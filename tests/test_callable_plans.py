@@ -210,32 +210,34 @@ def _generated_ast_hash(
 
 
 def test_def_signature_plan_preserves_generated_python_ast() -> None:
-    assert _generated_ast_hash("def_signature", DEF_SIGNATURE_SOURCE) == "856978009dca02c7"
+    assert _generated_ast_hash("def_signature", DEF_SIGNATURE_SOURCE) == "4577b57a0f2628a2"
 
 
 def test_region_signature_plan_preserves_generated_python_ast() -> None:
-    assert _generated_ast_hash("region_signature", REGION_SIGNATURE_SOURCE) == "d49d047e1cf94283"
+    assert _generated_ast_hash("region_signature", REGION_SIGNATURE_SOURCE) == "c5ef378c126fa103"
 
 
 def test_scoped_call_slot_plans_preserve_generated_python_ast() -> None:
-    assert _generated_ast_hash("scoped_call_slot", SCOPED_CALL_SLOT_SOURCE) == "81877fce9690daf9"
+    # Stream lowering keeps the slot callback on ``_append`` and yields the call.
+    assert _generated_ast_hash("scoped_call_slot", SCOPED_CALL_SLOT_SOURCE) == "c96e76e2fd8e45a2"
     assert (
         _generated_ast_hash(
             "scoped_call_slot",
             SCOPED_CALL_SLOT_SOURCE,
             include_attributes=True,
         )
-        == "a87738b271750427"
+        == "fd4b01a581575b8a"
     )
 
 
 def test_nested_call_slot_plans_preserve_generated_python_ast() -> None:
-    assert _generated_ast_hash("nested_call_slot", NESTED_CALL_SLOT_SOURCE) == "7794e434b2ae552f"
+    # Stream lowering keeps the slot callback on ``_append`` and yields the call.
+    assert _generated_ast_hash("nested_call_slot", NESTED_CALL_SLOT_SOURCE) == "c67b68345a263efa"
     assert (
         _generated_ast_hash(
             "nested_call_slot",
             NESTED_CALL_SLOT_SOURCE,
             include_attributes=True,
         )
-        == "02121ac06a6b375a"
+        == "f1cd47c6f4f708e2"
     )

@@ -1,6 +1,6 @@
 ---
-title: Reference
-description: API, filters, tests, and configuration reference
+title: "Kida API and template language reference"
+description: "Find a Python method, template filter, test, configuration option or command-line flag."
 draft: false
 weight: 60
 lang: en
@@ -16,56 +16,23 @@ category: reference
 cascade:
   type: doc
 icon: bookmark
+nav_title: "Reference"
 ---
 
-# Reference
+# Kida API and template language reference
 
-Technical reference documentation for Kida.
+**Python** · [Environment](/docs/reference/api/#environment) loads templates.
+[Template](/docs/reference/api/#template) renders them.
+See [loaders](/docs/reference/api/#loaders) for search paths and
+[configuration](/docs/reference/configuration/) for defaults.
 
-:::{cards}
-:columns: 2
-:gap: medium
+**Template language** · Look up a [tag or expression](/docs/syntax/),
+[filter](/docs/reference/filters/) to transform a value or
+[test](/docs/reference/tests/) to check a condition.
 
-:::{card} API Reference
-:icon: code
-:link: /docs/reference/api/
-:description: Environment, Template, Loaders
-Core classes and methods.
-:::{/card}
+**Command line** · [Check, format or render templates](/docs/reference/cli/).
+Look up an [error code](/docs/errors/) or
+[diagnose a failed render](/docs/troubleshooting/).
 
-:::{card} Filters
-:icon: filter
-:link: /docs/reference/filters/
-:description: All built-in filters
-Complete filter reference with examples.
-:::{/card}
-
-:::{card} Tests
-:icon: check-circle
-:link: /docs/reference/tests/
-:description: All built-in tests
-Boolean predicates for conditionals.
-:::{/card}
-
-:::{card} Configuration
-:icon: settings
-:link: /docs/reference/configuration/
-:description: Environment options
-All configuration options explained.
-:::{/card}
-
-:::{card} CLI Reference
-:icon: terminal
-:link: /docs/reference/cli/
-:description: kida check, render, fmt
-Command-line tools and flags.
-:::{/card}
-
-:::{card} Error Codes
-:icon: warning
-:link: /docs/errors/
-:description: K-LEX, K-PAR, K-RUN, K-TPL
-Reference for all error codes and fixes.
-:::{/card}
-
-:::{/cards}
+**Integrations** · Read the [Python API contract](/docs/reference/api/#contract-status)
+or browse the [generated API index](/api/).

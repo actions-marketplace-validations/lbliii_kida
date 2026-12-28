@@ -1,6 +1,6 @@
 ---
-title: About
-description: Architecture, performance, comparisons, and design philosophy for the Kida Python template engine
+title: "When to choose Kida for Python templates"
+description: "Compare Kida with Jinja2, check whether your templates can share an environment across threads and interpret the rendering benchmarks."
 draft: false
 weight: 00
 lang: en
@@ -17,12 +17,15 @@ category: about
 cascade:
   type: doc
 icon: info
+nav_title: "About"
 ---
 
-# About
+# When to choose Kida for Python templates
 
-Understand Kida's design, performance profile, and where it fits as a Python template
-engine or Jinja2 alternative.
+If you're moving from Jinja2, start with a template your application already
+uses. [Compare its syntax](/docs/about/comparison/), then check
+[what your workers can share](/docs/about/thread-safety/) before you
+[measure rendering time](/docs/about/performance/).
 
 :::{cards}
 :columns: 2

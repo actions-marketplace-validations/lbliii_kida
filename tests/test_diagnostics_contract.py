@@ -79,6 +79,8 @@ def test_components_json_output_snapshot(tmp_path: Path, capsys) -> None:
             "depends_on": [],
             "vararg": None,
             "kwarg": None,
+            "import": '{% from "card.html" import badge %}',
+            "call": "{{ badge(label=...) }}",
         },
         {
             "name": "card",
@@ -103,6 +105,13 @@ def test_components_json_output_snapshot(tmp_path: Path, capsys) -> None:
             "depends_on": [],
             "vararg": None,
             "kwarg": None,
+            "import": '{% from "card.html" import card %}',
+            "call": (
+                "{% call card(title=..., subtitle=...) %}\n"
+                "  {% slot header %}...{% end %}\n"
+                "  ...\n"
+                "{% end %}"
+            ),
         },
     ]
 
@@ -275,7 +284,7 @@ def test_undefined_diagnostic_markdown_escapes_surrounding_text(tmp_path: Path) 
 
     markdown = exc_info.value.to_diagnostic().format_markdown()
     assert "### K-RUN-001: Undefined variable" in markdown
-    assert "**Location:** `page.html:2`" in markdown
+    assert "**Location:** `page.html:2:3`" in markdown
     assert "```text" in markdown
     assert ">   2 | {{ missing_value }} | @here" in markdown
     assert "\\#\\# heading" not in markdown

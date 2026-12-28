@@ -7,11 +7,183 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-20
+
+### Fixed
+
+- Inherited fragments and template structure refresh after a parent edit or targeted cache clear. Relative references and errors inside inherited blocks use the file that defines the block.
+- Automatic reload detects higher-priority in-memory overrides and file replacements that preserve size and modification time.
+- Streaming preserves nested component output across synchronous and asynchronous renders.
+
 ### Changed
 
+- Kida skips discarded diagnostics for guarded lookups and avoids repeated filesystem checks during reload. Rebuild sealed precompiled template bundles with 0.16.1 before deployment. Writable caches refresh automatically.
+- The documentation now follows one menu from escaped HTML through components and fragments. The repository includes an optional Kida Verify plugin for Claude Code and Codex.
+
+## [0.16.0] - 2026-12-18
+
+### Added
+
+- A child template that overrides a `{% block %}` its parent chain does not have now gets a `K-WARN-003` template warning naming the parent file and the blocks it does have, instead of silently rendering nothing for that block. The warning is recomputed when the parent changes.
+- Structured logging for compiles, cache hits and misses, and slow renders; machine-readable error reports via `kida.error_report.error_to_dict()` and `kida render --error-format json`; compile errors now name templates loaded with `from_string()`; error messages are plain text when stderr is not a terminal.
+
+### Changed
+
+- **Breaking (opt out available):** a template that binds the same component name twice, through two `{% def %}` blocks, a `{% def %}` plus an import, or imports of one name from two templates, now fails to compile with `K-CMP-003`. The message names both sites and the files they resolve to. Before, the later binding silently won. Use `{% from "x" import name as other %}` to keep both, or set `Environment(duplicate_definitions="warn")` or `"ignore"` to keep compiling. `FileSystemLoader` and `ChoiceLoader` gain `resolve_filename()`.
+- Concurrent renders using `FileSystemLoader` with automatic reload can now check cached template files in parallel. Kida rechecks the cache entry before reuse so an in-flight lookup respects explicit invalidation and replacement.
+- Named template imports now wrap only the requested callables, avoiding signature inspection of unrelated globals and context values. Namespace imports still expose all entries.
+- The README demonstrates how to render a page and a live search fragment from one template and check component calls before deployment.
+- The new getting started guide shows how to check a component call. Furatena provides searchable HTML and Markdown editions.
+
+### Fixed
+
+- A missing variable that a block reads two or more times now reports the line of its first read; before, the hoisted lookup ran ahead of every line marker and the error had no line. `{% with %}` and `{% provide %}` bindings also report their line. A failed `{% def %}` call now reads "Component 'card' called with invalid props: missing required prop 'title'" (code `K-CMP-001`) at the call site instead of naming a compiled wrapper. Reading an attribute of a `None` value no longer blames `str`.
+- Shared documentation links now include page-specific preview images on LinkedIn and X.
+- Template reloads now follow what the loader resolves today. A file added to (or removed from) a higher-priority search path, such as an earlier `FileSystemLoader` directory or `ChoiceLoader` entry, replaces the cached template on the next `get_template()`. A same-mtime edit that changes the file size is no longer missed. With `validate_calls=True`, a template is recompiled when a template it imports components from changes, so call-site warnings never describe an old signature. Two templates that import each other no longer recurse forever during call validation.
+- `select`, `reject`, `selectattr`, and `rejectattr` now apply comparison tests (`lt`, `le`, `gt`, `ge`, `ne`, `lessthan`, `greaterthan`, `in`) and `sameas`. They used to fall back to a truthiness check, so `rejectattr("age", "lt", 18)` dropped every item with a non-zero age. `sameas` now compares identity, not equality. An unknown test name, or a test that cannot compare its value (such as `lt` on `None`), now raises `TemplateRuntimeError` (`K-RUN-002`) instead of silently checking truthiness.
+- `sum`, `min`, `max`, and `unique` with `attribute=` now read dict keys, as `map(attribute=...)` always did. `{{ rows | sum(attribute="n") }}` over `[{"n": 1}, {"n": 14}]` gave `0` and now gives `15`; `unique(attribute=...)` collapsed every dict row into one. Every filter that takes `attribute=` now shares one resolver that accepts dotted paths (`"author.name"`) and integer segments (`"tags.0"`). `sum`, `min`, and `max` raise `TemplateRuntimeError` (`K-RUN-002`) for an item without the field instead of counting it as `0`; use `selectattr(field, "defined")` first to skip such items.
+
+  The bundled Jest report template sums `perfStats.runtime` this way, so it always printed a run time of `0.0s`; it now prints the real run time.
+
+### Security
+
+- Template arithmetic that would build an absurdly large value now raises `SizeLimitError` (`K-RUN-018`) before the value is built. `Environment(max_int_bits=..., max_sequence_size=...)` caps `**`, integer and repetition `*`, growth by `+` and `~`, `range()` and the `center`, `indent`, `batch` and `slice` filters. The guard is on by default, with tighter defaults on `SandboxedEnvironment`. Previously `{{ 9 ** 9 ** 9 }}` grew to tens of gigabytes.
+
+
+## [0.15.0] - 2026-12-12
+
+### Added
+
+- `kida syntax --json` writes the `kida.syntax/1` manifest generated from the parser, filter, test, global, and error registries. `kida syntax --prompt` writes an agent cheat sheet of at most 80 lines. `kida --version --json` adds `dialect_digest`, the sha256 of that manifest. A later Bangle file format can reuse the manifest to tell agents which Kida syntax is valid. (`#395`)
+- Templates can be compiled ahead of time into a read-only bytecode cache. `Environment.precompile(names=None, *, cache)` walks the loader and static `include`, `extends`, `import`, and `embed` targets, writes the bytecode files and a sorted `kida.precompile/1` manifest, and returns a report that lists each syntax or missing-file error as one row. `kida compile <root>... --out DIR` prints the same report as JSON. At runtime, `BytecodeCache(directory, readonly=True)` with `auto_reload=False` loads by template name and ABI tag without hashing the source or writing. A missing entry or an ABI mismatch raises `PrecompiledCacheError`; `on_mismatch="recompile"` compiles that template in memory and still writes nothing. (`#393`)
+- A Hypothesis harness fuzzes Kida the way a Plume page uses it: sandboxed, autoescaped, strict layouts rendered with typed data, at valid, near-valid, and garbage input levels, with oracles comparing whole renders with `render_block`, source compiles with the bytecode cache, and serial with concurrent renders. Known gaps are recorded as strict expected failures. Tests only.
+
+### Changed
+
+- `import kida` no longer loads `kida.utils.workers` or `kida.extensions`. `Extension`, `WorkerEnvironment`, and the worker-planning helpers load on first access and are the same objects as before. `from kida import X`, `from kida.utils import X`, star imports, and type checking behave as before.
+- The bytecode cache ABI tag ends its Python segment with `t` on a free-threaded build (`py314t_...`) and has no `t` on a regular build (`py314_...`). Writable caches built by 0.14.0 are ignored and rebuilt; nothing needs to be cleared by hand.
+- **Behavior change:** `template_metadata()`, `block_metadata()`, and `depends_on()` on a template that uses `{% extends %}` analyze that template only and no longer load the parent. Before, with no loader configured, `template_metadata()` raised; with a loader, the parent's blocks and dependencies were included. `template_metadata(follow_extends=True)` restores the merged view: the parent chain is loaded and its blocks placed underneath this template's own blocks, and the child's blocks win on a name clash. A missing parent falls back to this template's own metadata, and an extends cycle stops. `get_structure()` and `list_blocks()` still follow the parent chain.
+- **Behavior change:** `depends_on()` and block dependency lists report only names read from the outside context. Names the template assigns itself (`{% let %}`, `{% set %}`, loop targets, `{% with %}` bindings, `{% def %}` parameters, slot bindings, and names imported with `{% from ... import %}`) are omitted. A name read before it is assigned is still reported, and an assignment inside an `{% if %}` or loop does not hide a later read.
+
+### Fixed
+
+- `Template.render_block` and `Template.render_block_stream_async` no longer raise `NameError: name '_ls' is not defined` when the template has a top-level `{% let %}` whose value depends on context or filters, such as `{% let n = xs | length %}`. Every block failed before, including blocks that never used the name. Block setup now evaluates those lets the same way a full render does.
+- In the sandboxed environment, a data field named like a mutating collection method (`add`, `pop`, `append`, `update`, `clear`, `remove`, `discard`, `extend`, `insert`, `sort`, `reverse`) now renders when it is stored data: a mapping key, an instance or slot attribute, or a non-callable class attribute such as a property or namedtuple field. Mapping keys win over attributes, including for mappings that are not dict subclasses (`UserDict`, `ChainMap`, `MappingProxyType`), so `{{ item.items }}` reads the stored value instead of the bound method. Names supplied only through a custom `__getattr__`, real methods, and explicitly blocked names stay blocked. (`#422`)
+
+## [0.14.0] - 2026-12-11
+
+### Added
+
+- Add `kida --version` and `kida --version --json`. The JSON document is `kida.version/1`: Kida version, Python version, free-threading, and the opaque `dialect_id`. The syntax manifest and its content digest are a separate follow-up. (`#395`)
+- A differential test corpus renders shared-syntax templates with Kida and Jinja2 and fails CI on unexpected divergence. Intentional differences are listed with reasons; see docs/jinja-differential-corpus.md.
+- Added `kida.taste`: the frozen v1 verdict format that the design-perception plugin
+  emits (JSON Schema at `schemas/taste/v1/verdict.schema.json`, a zero-dependency
+  `TasteVerdict` dataclass, and a validator), an append-only JSONL verdict log, a
+  `python -m kida.taste` CLI to validate and append verdicts, and an experimental
+  candidate-rule stub. Nothing in the template engine uses it yet.
+- Added a report-only Furatena seam canary. It installs Furatena's locked
+  dependencies, replaces only `kida-templates` with the candidate checkout, and
+  runs the component-seam and packaged-layout tests. The job does not gate a
+  release, and Furatena's lock stays at `kida-templates` 0.12.0.
+
+### Changed
+
+- `LiveRenderer` no longer writes output after `stop_auto()` returns or the context manager exits, including exit by exception. A render already in progress may finish internally, but its output is discarded. (`#377`)
+- `import kida` no longer loads `kida.coverage` and `kida.render_manifest`. The nine root exports they provide (`CoverageCollector`, `CoverageResult`, `FreezeCache`, `FreezeCacheStats`, `ManifestDiff`, `RenderManifest`, `SearchEntry`, `SearchManifestBuilder`, `default_field_extractor`) load on first access and stay in `kida.__all__`; each is the same object as in its module. `from kida import X`, `from kida import *` and `dir(kida)` behave as before. This removes two modules from the basic import and render path.
+
+### Fixed
+
+- Kida now works inside frozen apps such as PyInstaller bundles. The automatic bytecode cache moves to a per-user cache directory when Kida is frozen or the template directory is read-only, so nothing is written inside a signed bundle and `Environment` construction no longer fails on a read-only directory. `kida.__version__` and the cache key no longer depend on package metadata, and a PyInstaller hook collects Kida's built-in templates and metadata automatically, so apps no longer need `--copy-metadata kida-templates`. `PackageLoader` now raises `TemplateNotFoundError` with a frozen-layout hint when a package's template directory is missing, instead of listing no templates. (`#392`)
+- Wheels now include the built-in templates (readme presets, terminal and markdown components); earlier wheels shipped only the Python modules, so those helpers could not find their templates after a pip install.
+- `reverse` on a string now returns the reversed string instead of a list of characters. Other sequences still return a reversed list.
+- `selectattr` and `rejectattr` without a test now keep or drop items by the truthiness of the attribute, like Jinja, and read mapping keys as well as object attributes. Before, mapping items were never matched.
+- `slice` now splits a sequence into contiguous groups like Jinja (`[1, 2, 3] | slice(2)` gives `[[1, 2], [3]]`, not `[[1, 3], [2]]`) and honors `fill_with`. The old round-robin split was never documented or tested beyond the group count. Templates that relied on it will see different groups.
+
+### Security
+
+- The default `tojson` output now escapes `<`, `>`, `&` and `'` as `\u003c`, `\u003e`, `\u0026` and `\u0027`, like Jinja's `htmlsafe_json_dumps`. It is safe in script blocks (including `<!--<script>`) and in single-quoted attributes. Before, only `</` was escaped. JSON parsers decode the escapes back to the same data; `tojson(attr=true)` is unchanged.
+
+
+## [0.13.1] - 2026-12-10
+
+### Added
+
+- `{% include %}` with keyword arguments reports `K-PAR-007` and suggests
+  `{% from %}`. `kida components --json` adds paste-ready `import` and `call`
+  fields. (`#394`)
+
+## [0.13.0] - 2026-12-06
+
+### Added
+
+- Added a runnable app-owned local-component example with typed controls, a
+  product-specific scoped-slot pattern, accessible server-rendered state,
+  ordinary semantic CSS, static failure proofs, and machine-readable inspection. (`#279`)
+- Added a pinned Chirp downstream pilot for explicit framework and application
+  component roots. The minimal pilot environment verifies CLI validation,
+  deterministic discovery, source ownership, adapter rendering, and the absence
+  of an ambient `chirp-ui` dependency. (`#280`)
+- Added opt-in multi-root encapsulation advice with conservative `K-MOD-103`
+  findings for exact single-caller pass-through components. (`#283`)
+- Add a reproducible, machine-readable encapsulation-advice replay that proves
+  before/after render and call parity, downstream response-boundary handling,
+  false-positive/false-negative calibration, and analysis cost. (`#285`)
+- Add immutable, framework-neutral adapter context to opt-in multi-root
+  encapsulation advice so adapters can preserve response or public boundaries
+  while exposing nested extraction candidates. (`#286`)
+- Add opt-in single-template extraction-candidate diagnostics with exact spans,
+  conservative contributing signals, and tentative prop and slot interfaces.
+  (`#287`)
+- Added opt-in, policy-neutral template shape profiles under `kida.analysis`.
+  Immutable records and source/template entry points expose deterministic volume,
+  depth, control-flow, loop, dynamic-expression, component-call, slot, literal
+  attribute, dependency, repetition, fingerprint, and exact ownership-span facts
+  without adding advice, a score, CLI behavior, or top-level exports. (`#288`)
+- Add explicit namespaced multi-root inspection for `kida check`,
+  `kida components`, and programmatic adapters, with deterministic ownership,
+  source metadata, cross-root validation, and actionable `K-TPL-005`
+  configuration diagnostics. (`#292`)
+- `Template.source`, `Template.optimized_ast`, and `Template.environment` are
+  read-only inspection properties. `kida check` and analysis read them instead
+  of private template fields. Rendering is unchanged.
+  `estimate_template_weight()` applies its documented source-size factor for
+  templates larger than 5KB.
+
+### Changed
+
+- Cross-package sentinels and helpers now have public names in their owning
+  modules (`Undefined`, `MISSING`, coverage accessors, `STYLES`,
+  `html.spaceless`, and `identity_gettext`). The previous private names still
+  refer to the same objects.
+- PyPI Trusted Publishing keeps ``PYTHON_GIL=0`` on free-threaded gate/build
+  jobs only, never on the ``pypa/gh-action-pypi-publish`` upload job.
+- `Loader`, `Filter`, and `Test` are checked when a loader is configured and when
+  a filter or test is registered. A missing method, a non-callable, or a
+  signature that cannot accept the value Kida passes raises `TypeError` naming
+  what to change. Callables with no inspectable signature stay accepted, and
+  rendering does not repeat the check. (`#373`)
 - `FileSystemLoader.list_templates()` now includes `.kida` files alongside
   `.html` and `.xml`, returning recursively discovered, sorted, deduplicated
-  relative POSIX paths across search paths. (#360)
+  relative POSIX paths across search paths. (`#360`)
+- ``Token`` and ``TokenType`` are defined in ``kida.tokens`` and remain
+  exported from ``kida``. ``kida._types`` re-exports the same objects.
+
+### Fixed
+
+- Preserve compiler and component-validation warning parity across bytecode-cache
+  hits, including stable warning fields, ordering, Python warning categories, and
+  automatic replacement of malformed or incompatible warning metadata. (`#290`)
+- Streaming a `{% call %}` / `{% slot %}` component, including one imported
+  from another template, now matches `render()` on `render_stream()`,
+  `render_stream_async()`, and `render_block_stream_async()`. Slot callbacks
+  stay string builders when the surrounding template is lowered to a
+  generator. (`#305`)
+
+### Security
+
+- Enforce sandbox callable trust and cumulative output limits consistently across
+  full, block, sync-stream, and async-stream render surfaces. Applications using
+  `SandboxedEnvironment` should upgrade promptly. (`#304`)
 
 ## [0.12.0] - 2026-07-13
 

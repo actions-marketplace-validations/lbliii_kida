@@ -59,7 +59,7 @@ def audit_escaping(
     escaped output sites, unescaped output sites, ``| safe`` uses and review
     reasons, plus filters that intentionally return trusted markup.
     """
-    ast = getattr(template_or_ast, "_optimized_ast", template_or_ast)
+    ast = getattr(template_or_ast, "optimized_ast", template_or_ast)
     if ast is None:
         return []
     template_name = getattr(template_or_ast, "name", None)
@@ -153,8 +153,11 @@ def audit_escaping(
                             lineno=expr_node.lineno,
                             col_offset=expr_node.col_offset,
                             expression=_expr_label(expr_node.value),
-                            message="tojson returns trusted JSON markup for safe embedding.",
-                            suggestion="Use tojson(attr=true) inside HTML attributes.",
+                            message=(
+                                "tojson returns trusted JSON markup. Default output escapes <, >, & and ' "
+                                "so it is safe in script blocks and single-quoted attributes."
+                            ),
+                            suggestion="Use tojson(attr=true) inside double-quoted HTML attributes.",
                         )
                     )
                 elif expr_node.name == "xmlattr":

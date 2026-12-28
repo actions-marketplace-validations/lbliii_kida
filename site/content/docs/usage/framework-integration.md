@@ -24,7 +24,10 @@ icon: puzzle
 
 # Framework Integration
 
-Kida provides block-level rendering, introspection, and composition helpers for frameworks that need fragments (HTMX, Turbo), layout assembly, or template validation. Use these APIs when building adapters, validating routes, or composing layouts programmatically.
+Adding Kida to an app? [Start with your framework](/docs/tutorials/).
+If you’re writing an adapter, choose the response first. Use `render()`
+for a whole page and `render_block()` for a fragment such as a search
+result list. HTMX and Turbo can replace that list without reloading the page.
 
 ## Overview
 
@@ -248,6 +251,7 @@ and collapse generated Python traceback frames by default.
 - **Layout composition** — `render_with_blocks()` for programmatic layout assembly
 - **Streaming** — `render_stream()`, `render_stream_async()` for chunked HTTP
 - **Introspection** — `template_metadata()` for composition planning, `validate_block_exists()` before `render_block`
+- **Retained tree** — `template.optimized_ast` when a check needs the compiler's tree. `template_metadata()` stays the stable summary. Adapters that still read `_optimized_ast` keep working
 - **Literal block modifiers** — `BlockMetadata.modifiers` for framework-owned enhancement, fallback, and transport declarations
 - **Adapter** — `KidaAdapter` implements Chirp's `TemplateAdapter` interface
 
@@ -257,7 +261,7 @@ calls `meta.regions()` (or filters `meta.blocks` by `*_oob` suffix), extracts
 `cache_scope` and `depends_on` from each block's `BlockMetadata`, and builds a
 `LayoutContract` cached per template. On boosted navigation, Chirp renders the
 page fragment plus the OOB regions as `hx-swap-oob` updates. See [Chirp's Kida
-Integration](https://lbliii.github.io/chirp/docs/templates/kida-integration/)
+Integration](https://lbliii.github.io/chirp/docs/build-apps/html-fragments/kida-integration/)
 for the full flow.
 
 Kida validates only the generic modifier contract: unique names and literal
@@ -281,7 +285,7 @@ metadata alone does not change Kida rendering or cache identity.
 
 4. **No hard-coding** — The layout contract is built from AST analysis. Add or remove regions in templates; Chirp adapts automatically.
 
-See [Regions](/docs/syntax/functions/#regions) for syntax and [Chirp Kida Integration](https://lbliii.github.io/chirp/docs/templates/kida-integration/) for the full Chirp flow.
+See [Regions](/docs/syntax/functions/#regions) for syntax and [Chirp Kida Integration](https://lbliii.github.io/chirp/docs/build-apps/html-fragments/kida-integration/) for the full Chirp flow.
 
 ## See Also
 

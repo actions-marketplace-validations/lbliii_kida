@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import warnings
 from collections import deque
+from collections.abc import Mapping
 from itertools import groupby, islice
 from typing import Any
 
-from kida.exceptions import CoercionWarning
+from kida.exceptions import CoercionWarning, ErrorCode, TemplateRuntimeError
 
 # Sort key tuple constants for clarity
 SORT_KEY_NONE = (1, 0, 0)  # None/empty values sort last
@@ -21,6 +22,65 @@ def _make_sort_key_numeric(value: int | float) -> tuple[int, int, int | float]:
 def _make_sort_key_string(value: str) -> tuple[int, int, str]:
     """Create sort key for string value."""
     return (0, 1, value)
+
+
+MISSING: Any = object()
+"""Sentinel returned by `_resolve_attribute` when a field is absent."""
+
+
+def _resolve_segment(obj: Any, segment: str) -> Any:
+    """Read one path segment: mapping key, then attribute, then integer index."""
+    if obj is None:
+        return MISSING
+    if isinstance(obj, Mapping):
+        if segment in obj:
+            return obj[segment]
+        if segment.isdigit() and int(segment) in obj:
+            return obj[int(segment)]
+        return MISSING
+    try:
+        return getattr(obj, segment)
+    except AttributeError:
+        pass
+    if segment.isdigit():
+        try:
+            return obj[int(segment)]
+        except IndexError, KeyError, TypeError:
+            pass
+    return MISSING
+
+
+def _resolve_attribute(item: Any, path: str) -> Any:
+    """Resolve the ``attribute=`` argument of a filter against one item.
+
+    ``path`` may be dotted (``"author.name"``) and may contain integer
+    segments (``"tags.0"``). Each segment reads a mapping key from a mapping
+    (never a dict method such as ``items``), an attribute from any other
+    object, and finally an integer index. Returns ``MISSING`` when a segment is
+    absent or an intermediate value is None, so callers decide what a missing
+    field means instead of receiving a silent default.
+    """
+    current = item
+    for segment in path.split("."):
+        current = _resolve_segment(current, segment)
+        if current is MISSING:
+            return MISSING
+    return current
+
+
+def _missing_attribute_error(filter_name: str, attribute: str, index: int, item: Any) -> Exception:
+    """Build the error raised when a reducing filter meets an item without the field."""
+    return TemplateRuntimeError(
+        f"Filter '{filter_name}' found no field '{attribute}' on item {index} "
+        f"({type(item).__name__})",
+        expression=f"| {filter_name}(attribute='{attribute}')",
+        values={f"item[{index}]": item},
+        suggestion=(
+            f"Give every item a '{attribute}' field, or drop items without it first: "
+            f"| selectattr('{attribute}', 'defined') | {filter_name}(attribute='{attribute}')"
+        ),
+        code=ErrorCode.FILTER_ERROR,
+    )
 
 
 def _filter_attr(value: Any, name: str) -> Any:
@@ -110,8 +170,14 @@ def _filter_join(value: Any, separator: str = "") -> str:
     return separator.join(str(x) for x in value)
 
 
-def _filter_reverse(value: Any) -> list[Any]:
-    """Reverse sequence."""
+def _filter_reverse(value: Any) -> Any:
+    """Reverse a string or a sequence.
+
+    A string comes back as a reversed string, like Jinja. Anything else comes
+    back as a reversed list.
+    """
+    if isinstance(value, str):
+        return value[::-1]
     return list(reversed(value))
 
 
@@ -133,10 +199,24 @@ def _filter_batch(value: Any, linecount: int, fill_with: Any = None) -> list[lis
 
 
 def _filter_slice(value: Any, slices: int, fill_with: Any = None) -> list[list[Any]]:
-    """Slice items into number of groups."""
-    result: list[list[Any]] = [[] for _ in range(slices)]
-    for idx, item in enumerate(value):
-        result[idx % slices].append(item)
+    """Split items into `slices` contiguous groups, like Jinja.
+
+    Earlier groups take the extra items, so `[1, 2, 3] | slice(2)` is
+    `[[1, 2], [3]]`. When `fill_with` is given, the groups that did not get an
+    extra item are padded with it so every group has the same length.
+    """
+    items = list(value)
+    per_slice, with_extra = divmod(len(items), slices)
+    result: list[list[Any]] = []
+    offset = 0
+    for number in range(slices):
+        start = offset + number * per_slice
+        if number < with_extra:
+            offset += 1
+        group = items[start : offset + (number + 1) * per_slice]
+        if fill_with is not None and number >= with_extra:
+            group.append(fill_with)
+        result.append(group)
     return result
 
 
@@ -260,7 +340,7 @@ def _filter_map(
         return []
     try:
         if attribute:
-            return [_filter_attr(item, attribute) for item in value]
+            return [_map_value(_resolve_attribute(item, attribute)) for item in value]
         if args:
             method_name = args[0]
             return [getattr(item, method_name)() for item in value]
@@ -275,13 +355,27 @@ def _filter_map(
         return []
 
 
+def _map_value(val: Any) -> Any:
+    """`map(attribute=...)` renders a missing or None field as "" (None-resilient)."""
+    return "" if val is MISSING or val is None else val
+
+
+def _item_attr(item: Any, attr: str) -> Any:
+    """Resolve `attr` (dotted, mapping key or attribute) on `item`; None when missing."""
+    val = _resolve_attribute(item, attr)
+    return None if val is MISSING else val
+
+
 def _filter_selectattr(value: Any, attr: str, *args: Any) -> list[Any]:
-    """Select items where attribute passes test."""
+    """Select items where the attribute is truthy, or passes the given test.
+
+    Items may be mappings (read by key) or objects (read by attribute).
+    """
     from kida.environment.tests import _apply_test
 
     result = []
     for item in value:
-        val = getattr(item, attr, None)
+        val = _item_attr(item, attr)
         if args:
             test_name = args[0]
             test_args = args[1:] if len(args) > 1 else ()
@@ -293,12 +387,15 @@ def _filter_selectattr(value: Any, attr: str, *args: Any) -> list[Any]:
 
 
 def _filter_rejectattr(value: Any, attr: str, *args: Any) -> list[Any]:
-    """Reject items where attribute passes test."""
+    """Reject items where the attribute is truthy, or passes the given test.
+
+    Items may be mappings (read by key) or objects (read by attribute).
+    """
     from kida.environment.tests import _apply_test
 
     result = []
     for item in value:
-        val = getattr(item, attr, None)
+        val = _item_attr(item, attr)
         if args:
             test_name = args[0]
             test_args = args[1:] if len(args) > 1 else ()
@@ -335,12 +432,6 @@ def _filter_groupby(value: Any, attribute: str) -> list[dict[str, Any]]:
 
     """
 
-    def get_key(item: Any) -> Any:
-        # Support dict-style access for dict items
-        if isinstance(item, dict):
-            return item.get(attribute)
-        return getattr(item, attribute, None)
-
     def _sort_tuple(val: Any) -> tuple[Any, ...]:
         """None-safe sort tuple from a pre-extracted key value."""
         if val is None or val == "":
@@ -350,7 +441,7 @@ def _filter_groupby(value: Any, attribute: str) -> list[dict[str, Any]]:
         return (0, str(val).lower())
 
     # Extract key once per item, sort, then group
-    keyed = [(get_key(item), item) for item in value]
+    keyed = [(_item_attr(item, attribute), item) for item in value]
     keyed.sort(key=lambda x: _sort_tuple(x[0]))
     return [
         {"grouper": key, "list": [pair[1] for pair in group]}
@@ -405,7 +496,7 @@ def _filter_sort(
         values: list[tuple[int, int, int | float | str]] = []
         for attr in attributes:
             attr = attr.strip()
-            val = _filter_attr(item, attr)
+            val = _map_value(_resolve_attribute(item, attr))
 
             # Defensive: Handle None and "" (None-resilient) first
             if val is None or val == "":
@@ -445,7 +536,7 @@ def _filter_sort(
                 if attributes:
                     for attr in attributes:
                         attr = attr.strip()
-                        val = _filter_attr(item, attr)
+                        val = _map_value(_resolve_attribute(item, attr))
                         if val is None or val == "":
                             # Get a representative label for the item
                             item_label = (
@@ -483,7 +574,7 @@ def _filter_unique(
     seen: set[Any] = set()
     result = []
     for item in value:
-        val = getattr(item, attribute, None) if attribute else item
+        val = _item_attr(item, attribute) if attribute else item
         if not case_sensitive and isinstance(val, str):
             val = val.lower()
         if val not in seen:

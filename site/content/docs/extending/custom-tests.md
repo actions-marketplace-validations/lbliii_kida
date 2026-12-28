@@ -1,6 +1,6 @@
 ---
-title: Custom Tests
-description: Create custom test functions for conditionals
+title: "Add a custom condition to Kida templates"
+description: "Register a Python test function and use it in a template conditional to check a value."
 draft: false
 weight: 20
 lang: en
@@ -13,9 +13,10 @@ keywords:
 - extending
 - is
 icon: check-circle
+nav_title: "Custom Tests"
 ---
 
-# Custom Tests
+# Add a custom condition to Kida templates
 
 Tests are boolean predicates used with `is` in conditionals.
 
@@ -31,6 +32,8 @@ def is_positive(value):
 
 env.add_test("positive", is_positive)
 ```
+
+Registration uses the same call shape as filters: `func(value, *args, **kwargs)`. The tested value is the first positional argument. A non-callable or a function that cannot accept that value raises `TypeError` from `add_test()`, `update_tests()`, `env.tests[name] = func`, `@env.test`, and extension `get_tests()`. The return value is used as a boolean and is not type-checked. Rendering does not repeat the check.
 
 Template usage:
 

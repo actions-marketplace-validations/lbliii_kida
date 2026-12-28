@@ -33,6 +33,7 @@ Example:
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from enum import Enum
 from html import escape as html_escape
@@ -113,12 +114,14 @@ class ErrorCode(Enum):
     # Component validation errors/warnings (K-CMP-xxx)
     COMPONENT_CALL_SIGNATURE = "K-CMP-001"
     COMPONENT_TYPE_MISMATCH = "K-CMP-002"
+    COMPONENT_DUPLICATE_DEFINITION = "K-CMP-003"
 
     # Extended runtime errors (K-RUN-xxx continued)
     ENV_GARBAGE_COLLECTED = "K-RUN-014"
     NOT_COMPILED = "K-RUN-015"
     NO_LOADER = "K-RUN-016"
     NOT_IN_RENDER_CONTEXT = "K-RUN-017"
+    SIZE_LIMIT = "K-RUN-018"
 
     # Extended parser errors (K-PAR-xxx continued)
     UNSUPPORTED_SYNTAX = "K-PAR-007"
@@ -126,6 +129,7 @@ class ErrorCode(Enum):
     # Warnings (K-WARN-xxx) — used with TemplateWarning, not exceptions
     FILTER_PRECEDENCE = "K-WARN-001"
     JINJA2_SET_SCOPING = "K-WARN-002"
+    BLOCK_NOT_IN_PARENT = "K-WARN-003"
 
     # Static analysis findings (K-{DOMAIN}-xxx)
     PRIVACY_SENSITIVE_CONTEXT = "K-PRI-001"
@@ -599,6 +603,27 @@ def build_source_snippet(
     return SourceSnippet(lines=lines, error_line=error_line, column=column)
 
 
+def _column_in_snippet(snippet: SourceSnippet, needle: str | None) -> int | None:
+    """Return the 0-based column of ``needle`` on the snippet's error line."""
+    if not needle:
+        return None
+    for lineno, content in snippet.lines:
+        if lineno == snippet.error_line:
+            index = content.find(needle)
+            return index if index >= 0 else None
+    return None
+
+
+def locate_in_snippet(snippet: SourceSnippet | None, needle: str | None) -> SourceSnippet | None:
+    """Attach a column to a runtime snippet when the failing text is on its line."""
+    if snippet is None or snippet.column is not None:
+        return snippet
+    column = _column_in_snippet(snippet, needle)
+    if column is None:
+        return snippet
+    return dataclasses.replace(snippet, column=column)
+
+
 class TemplateError(Exception):
     """Base exception for all Kida template errors.
 
@@ -805,7 +830,11 @@ class TemplateRuntimeError(TemplateError):
         self.template_name = template_name
         self.lineno = lineno
         self.suggestion = suggestion
-        self.source_snippet = source_snippet
+        expression_text = expression
+        if expression_text:
+            expression_text = expression_text.strip().removeprefix("{{{").removeprefix("{{")
+            expression_text = expression_text.removesuffix("}}}").removesuffix("}}").strip()
+        self.source_snippet = locate_in_snippet(source_snippet, expression_text or None)
         self.template_stack = template_stack or []
         self.component_stack = component_stack or []
         self.code = code if code is not None else ErrorCode.RUNTIME_ERROR
@@ -930,6 +959,33 @@ class RequiredValueError(TemplateRuntimeError):
         )
 
 
+class SizeLimitError(TemplateRuntimeError):
+    """Template arithmetic would build an absurdly large value.
+
+    Raised before the value is built, when `**`, `*`, `+`/`~` or `range()`
+    would produce an integer wider than `Environment.max_int_bits` or a
+    string, list or range longer than `Environment.max_sequence_size`. It
+    carries the limit and the name of the setting that controls it.
+
+    Example:
+            >>> {{ 9 ** 9 ** 9 }}
+        SizeLimitError: Exponentiation result would exceed the max_int_bits limit of 1,000,000 bits
+          Location: page.html:3
+
+    Attributes:
+        limit: The limit that was exceeded.
+        setting: The Environment setting that controls the limit.
+    """
+
+    code: ErrorCode | None = ErrorCode.SIZE_LIMIT
+
+    def __init__(self, message: str, *, limit: int, setting: str, **kwargs: Any):
+        self.limit = limit
+        self.setting = setting
+        kwargs.setdefault("code", ErrorCode.SIZE_LIMIT)
+        super().__init__(message, **kwargs)
+
+
 class NoneComparisonError(TemplateRuntimeError):
     """Attempted to compare None values, typically during sorting.
 
@@ -1024,7 +1080,7 @@ class UndefinedError(TemplateError):
         self.lineno = lineno
         self.available_names = frozenset(available_names or ())
         self._available_names = self.available_names or None
-        self.source_snippet = source_snippet
+        self.source_snippet = locate_in_snippet(source_snippet, name)
         self.template_stack = list(template_stack or [])
         self.component_stack = list(component_stack or [])
         self.kind = kind

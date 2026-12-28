@@ -1,6 +1,6 @@
 ---
-title: Migrate from Jinja2
-description: Rewrite Jinja2 templates for Kida
+title: "Migrate an existing Jinja2 project to Kida"
+description: "Work through the changes to template syntax and rendering behavior when porting an existing application."
 draft: false
 weight: 10
 lang: en
@@ -14,15 +14,38 @@ keywords:
 - jinja2
 - switch
 icon: arrow-right
+nav_title: "Migrate from Jinja2"
 ---
 
-# Migrate from Jinja2
+# Migrate an existing Jinja2 project to Kida
 
 Guide for rewriting Jinja2 templates in Kida syntax.
 
-:::note[Not a Drop-In Replacement]
+:::{note} Not a Drop-In Replacement
 Kida is **not** compatible with Jinja2. Templates must be rewritten using Kida syntax. This guide helps you translate common patterns.
 :::
+
+## Port one macro
+
+Suppose a cart badge reads **2**. Before moving the whole checkout, make sure
+the badge still renders the same HTML. Run this with Jinja2 and Kida installed.
+
+```python
+from jinja2 import Template
+from kida import Environment
+
+old = Template("{% macro badge(n) %}<b>{{ n }}</b>{% endmacro %}{{ badge(2) }}")
+new = Environment().from_string(
+    "{% def badge(n) %}<b>{{ n }}</b>{% end %}{{ badge(2) }}"
+)
+assert old.render() == new.render() == "<b>2</b>"
+```
+
+The caller still passes `2`. Only the definition changed. Now try the
+real cart. If the count drops to zero, [check where the loop assigns the total](https://lbliii.github.io/kida/docs/syntax/control-flow/#why-a-jinja2-loop-counter-resets).
+If the badge vanishes after you move it to a file, [check the loader’s search path](https://lbliii.github.io/kida/docs/tutorials/refactor-safe-templates/#why-jinja2-cannot-find-a-template-in-the-same-folder).
+When the HTML is right but the browser shows something else,
+[follow the response to the browser](https://lbliii.github.io/lbliii/python-web-troubleshooting/).
 
 ## Prerequisites
 

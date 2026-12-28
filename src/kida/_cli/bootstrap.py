@@ -20,6 +20,7 @@ class _CommandHandler(Protocol):
 _COMMAND_MODULES: Mapping[str, str] = MappingProxyType(
     {
         "check": "kida._cli.check",
+        "compile": "kida._cli.compile",
         "render": "kida._cli.render",
         "extract": "kida._cli.extract",
         "readme": "kida._cli.readme",
@@ -27,12 +28,20 @@ _COMMAND_MODULES: Mapping[str, str] = MappingProxyType(
         "manifest": "kida._cli.manifest",
         "diff": "kida._cli.diff",
         "fmt": "kida._cli.fmt",
+        "syntax": "kida._cli.syntax",
     }
 )
 
 
 def main(argv: list[str] | None = None) -> int:
     """Parse arguments and load only the selected command implementation."""
+    import sys
+
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] in {"--version", "-V"}:
+        from kida._cli.version import print_version
+
+        return print_version(raw[1:])
     args = parse_args(argv)
     module = import_module(_COMMAND_MODULES[args.command])
     handler = cast("_CommandHandler", module.run)

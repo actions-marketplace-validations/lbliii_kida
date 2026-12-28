@@ -67,6 +67,11 @@ coverage.lcov
 !.cursor/skills/*/
 .cursor/skills/*/*
 !.cursor/skills/*/SKILL.md
+# The verify-kida skill keeps nested persona skills and its feature map.
+!.cursor/skills/verify-kida/*/
+.cursor/skills/verify-kida/*/*
+!.cursor/skills/verify-kida/*/SKILL.md
+!.cursor/skills/verify-kida/features/*.md
 
 # OS
 .DS_Store
@@ -94,5 +99,11 @@ benchmarks/output/
 # Generated audit reports
 reports/type-baseline.md
 
+# Optional Graphify source map. Rebuild with `make source-map` for the current HEAD.
+.kida-source-map/
+
 # AMP (collected agent output is ephemeral)
 .amp/collected/
+
+# Persona verification evidence (local proof artifacts)
+.verify-artifacts/

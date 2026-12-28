@@ -1,6 +1,7 @@
 ---
-title: Error Codes
-description: Reference for all Kida error codes with descriptions and fixes
+title: "Kida error codes and how to fix them"
+nav_title: "Error Codes"
+description: "Look up a Kida diagnostic by code and see which template, expression or render argument to change."
 draft: false
 weight: 50
 lang: en
@@ -18,7 +19,25 @@ keywords:
 icon: alert-triangle
 ---
 
-# Error Codes
+# Kida error codes and how to fix them
+
+Search this page for the code in your traceback. Two common errors point to
+different parts of the same render call.
+
+```python
+from kida import DictLoader, Environment
+
+env = Environment(loader=DictLoader({"base.html": "Hello, {{ name }}!"}))
+template = env.get_template("base.html")
+print(template.render(name="Ada"))  # Hello, Ada!
+```
+
+- [K-TPL-001](/docs/troubleshooting/template-not-found/) means the lookup
+  failed. Asking for `templates/base.html` here fails because the only key
+  in the loader is `base.html`.
+- [K-RUN-001](/docs/troubleshooting/undefined-variable/) means rendering
+  reached an undefined value. Calling `template.render()` here leaves
+  `name` undefined.
 
 Kida exceptions and static-analysis findings use the public `ErrorCode` registry
 to categorize diagnostics and link to this page. Exception codes are enum
@@ -117,6 +136,28 @@ Fix: Use underscores instead of hyphens. For example, `{% block settings-status 
 **Unsupported syntax** — A syntax construct was recognized but is not supported.
 
 Fix: Check the error message for the specific construct. Common case: `{% set x %}...{% endset %}` block capture is not supported — use `{% let x = ... %}` or `{% capture x %}...{% end %}` instead.
+
+`{% include %}` does not take arguments. A Jinja-style call is rejected with
+`K-PAR-007` and a suggestion to import the component, then call it:
+
+```kida
+{% include "activity.html", tool="x", result=y %}
+```
+
+```text
+K-PAR-007: include does not take arguments
+Suggestion: Kida components are {% def %} blocks. Import and call:
+{% from "activity.html" import <component> %} then
+{{ <component>(tool=..., result=...) }}.
+```
+
+Replace `<component>` with the `{% def %}` name. `kida components --json`
+prints that name in the `import` and `call` fields. `...` in the suggestion
+is a placeholder for a value. `include` still shares the current context;
+set variables with `{% let %}` before the include when you need to pass
+values into a partial that is not a component. The older
+`{% include "file.html" with var=value %}` hint is unchanged and still tells
+you to use `{% let %}`.
 
 ## Runtime Errors (K-RUN-xxx)
 
@@ -223,6 +264,12 @@ Fix: Pass a loader when creating the environment: `Environment(loader=FileSystem
 **Not in render context** — A function that requires an active render context was called outside of template rendering.
 
 Fix: Only call `get_render_context()` or context-dependent functions during `template.render()`.
+
+### k-run-018
+
+**Size limit exceeded** — Template arithmetic would build a value larger than the Environment allows. Kida checks `**`, `*` (numbers and str/list/tuple repetition), `+` and `~` on sequences, `range()` and the `center`, `indent`, `batch` and `slice` filters *before* building the result, so `{{ 9 ** 9 ** 9 }}` or `{{ "a" * n }}` with a huge `n` fails immediately instead of consuming memory. The error names the limit and the template line.
+
+Fix: Use smaller operands, or raise `Environment(max_int_bits=...)` / `Environment(max_sequence_size=...)` if the size is intentional. Pass `None` to turn a limit off.
 
 ## Template Loading Errors (K-TPL-xxx)
 
@@ -347,6 +394,31 @@ Example:
 
 Pass `5` or change the parameter type if string counts are intentional.
 
+### k-cmp-003
+
+**Component bound twice** — One template binds the same component name more
+than once: a {% def %} written twice, a {% def %} plus an import of the same
+name, or imports of that name from two different templates. The later binding
+silently replaces the earlier one, so the earlier component is never used. When
+the two come from different files, the wrong file can win without any error.
+
+By default this is a compile error that names both sites and, for imports, the
+files they resolve to. Set `Environment(duplicate_definitions="warn")` to get a
+warning instead, or `"ignore"` to keep the old last-binding-wins behavior.
+
+Fix: Rename one component, or import with an alias so both names exist.
+
+Example:
+
+```kida
+{% from "a.html" import card %}
+{% from "b.html" import card %}
+```
+
+Use `{% from "a.html" import card as card_a %}` and
+`{% from "b.html" import card as card_b %}`. Importing the same component from
+the same template twice is not an error.
+
 ## Privacy Findings (K-PRI-xxx)
 
 Static privacy lint findings are conservative review signals; they never echo
@@ -411,7 +483,9 @@ Fix: Enable escaping or make the trust boundary explicit.
 ### k-esc-004
 
 **Trusted JSON markup** — `tojson` intentionally returns trusted JSON markup.
-Use `tojson(attr=true)` inside HTML attributes.
+Its default output escapes `<`, `>`, `&` and `'` as unicode escapes, so it is safe in
+script blocks and single-quoted attributes. Use `tojson(attr=true)` inside
+double-quoted HTML attributes.
 
 ### k-esc-005
 
@@ -506,6 +580,22 @@ Enabled by default. Suppress with `warnings.filterwarnings("ignore", category=Mi
 The warning is also available through `kida check`, `diagnose_source()`, and
 `diagnose_directory()` with its template path, line, suggestion, and proven
 confidence. It is advisory and has no automatic edit.
+
+### k-warn-003
+
+**Block overrides nothing** — A child template defines a {% block %} that its
+parent chain does not have, so the block's content is never rendered. Jinja2
+ignores this silently too; in Kida it is the usual cause of a page that renders
+with an empty body after a typo or a rename in the layout.
+
+Only a literal {% extends "x" %} is checked, and only when the parent template
+loads. Blocks defined anywhere up the inheritance chain count. The warning names
+the parent file and lists the blocks it does have, and is recomputed when the
+parent changes.
+
+Fix: Rename the block to match the parent, or add it to the parent. Suppress with
+warnings.filterwarnings("ignore", category=KidaWarning) if a child intentionally
+overrides blocks that only some parents define.
 
 ## See Also
 

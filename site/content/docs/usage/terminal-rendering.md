@@ -1,5 +1,5 @@
 ---
-title: Terminal Rendering
+title: Terminal rendering and ANSI color controls
 description: Declarative terminal/CLI output with ANSI colors, components, and live rendering
 draft: false
 weight: 28
@@ -20,7 +20,7 @@ keywords:
 icon: terminal
 ---
 
-# Terminal Rendering
+# Terminal rendering and ANSI color controls
 
 Kida's terminal rendering mode lets you build CLI dashboards, status reports, and interactive terminal UIs using the same template syntax you use for HTML. Set `autoescape="terminal"` and you get ANSI color filters, box-drawing components, progress bars, live re-rendering, and automatic degradation across color depths and character sets.
 
@@ -110,7 +110,7 @@ Named color filters apply ANSI foreground colors. When colors are disabled (`ter
 
 ### Extended Color: `fg` and `bg`
 
-The `fg` and `bg` filters accept named colors, hex strings, 256-color indices, and RGB tuples. They degrade automatically based on the terminal's color depth (see [Color Depth & Fallback](#color-depth--fallback)).
+The `fg` and `bg` filters accept named colors, hex strings, 256-color indices, and RGB tuples. They degrade automatically based on the terminal's color depth (see [Color Depth & Fallback](#color-depth-fallback)).
 
 ```kida
 {# Hex color #}
@@ -488,6 +488,8 @@ with LiveRenderer(tpl, refresh_rate=0.1) as live:
     live.stop_auto()
     live.update(status="done")
 ```
+
+`stop_auto()` and leaving the `with` block (including by exception) are a hard stop: after either one, auto-refresh writes nothing more to the output stream. A render that was already running may finish in the background, but its output is discarded. Output you write yourself with `update()` is not affected.
 
 ### Spinner
 

@@ -1,6 +1,6 @@
 ---
-title: Functions
-description: Define reusable template functions and macros
+title: "Define reusable functions in a Kida template"
+description: "Declare a template function, pass parameters and reuse the resulting markup across a page."
 draft: false
 weight: 40
 lang: en
@@ -19,11 +19,15 @@ keywords:
 - type annotations
 - validate_calls
 icon: function
+nav_title: "Functions"
 ---
 
-# Functions
+# Define reusable functions in a Kida template
 
 Define reusable template functions within your templates.
+
+Moving a Jinja macro into its own file? If a name disappears after an
+import, [trace the value from the caller to the function](#why-does-a-jinja2-import-lose-a-variable).
 
 ## Defining Functions
 
@@ -452,6 +456,60 @@ Import all with a namespace:
 {{ forms.input("name") }}
 {{ forms.textarea("bio") }}
 ```
+
+### Why does a Jinja2 import lose a variable?
+
+You render a page with `user="Ada"`. An included file containing
+`Hello {{ user }}` prints **Hello Ada**. Move the same greeting into a
+macro in `macros.html` and a plain import can leave `user` undefined.
+
+```text
+page renders with user = "Ada"
+  ├─ include "greeting.html"       → reads user from the page
+  ├─ import greet                  → no page variable named user
+  └─ import greet, call greet(user) → receives "Ada" as an argument
+```
+
+An [import in Jinja](https://jinja.palletsprojects.com/en/stable/templates/#import-context-behavior)
+does not inherit the caller’s local variables by default. With strict
+undefined values, the first read fails. With Jinja’s default undefined
+value, printing a missing name can leave a blank.
+
+Give the greeting a parameter. In Jinja, save this in `macros.html`.
+
+```jinja
+{% macro greet(name) %}Hello {{ name }}{% endmacro %}
+```
+
+In Kida, write the same function with `def`.
+
+```kida
+{% def greet(name) %}Hello {{ name }}{% end %}
+```
+
+The calling template is identical in both engines.
+
+```kida
+{% from "macros.html" import greet %}
+{{ greet(user) }}
+```
+
+Both render **Hello Ada** with the original page data. If an existing
+zero-argument greeting intentionally reads `user` from its caller, keep
+the original definition and import it this way instead.
+
+```kida
+{% from "macros.html" import greet with context %}
+{{ greet() }}
+```
+
+Try rendering the page with `user="Lin"`. Expect **Hello Lin**.
+If the error says the file itself is missing, [check the loader root](/docs/troubleshooting/template-not-found/)
+before changing any arguments.
+
+Passing `user` explicitly fixes the missing name. What if the caller still
+passes `user` but a field inside it changes? [Catch a field rename before
+rendering](/docs/advanced/analysis/#did-a-field-rename-break-the-template).
 
 ## Best Practices
 

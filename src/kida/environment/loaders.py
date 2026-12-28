@@ -12,7 +12,9 @@ Built-in Loaders:
 - `FunctionLoader`: Wrap a callable as a loader (quick one-offs)
 
 Custom Loaders:
-Implement the Loader protocol:
+Implement the Loader protocol. ``Environment`` checks ``get_source(name)`` and
+``list_templates()`` when the loader is set and raises ``TypeError`` if either
+call would fail:
     ```python
     class DatabaseLoader:
         def get_source(self, name: str) -> tuple[str, str | None]:
@@ -39,9 +41,11 @@ from __future__ import annotations
 
 import importlib.resources
 import logging
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from kida.environment.protocols import validate_load_func
 from kida.exceptions import TemplateNotFoundError
 from kida.utils.template_keys import normalize_template_name
 
@@ -49,10 +53,23 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from os import stat_result
+
+
+type FileStamp = tuple[int, int, int, int]
+type FileProbe = tuple[str, FileStamp, int]
+
+
+def file_stamp(st: stat_result) -> FileStamp:
+    """Catch same-size replacements even when a writer preserves the mtime."""
+    return st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino
 
 
 class FileSystemLoader:
     """Load templates from filesystem directories.
+
+    [Check a missing template](https://lbliii.github.io/kida/docs/troubleshooting/template-not-found/)
+    by comparing its requested name with the loader root.
 
     Searches one or more directories for templates by name. The first matching
     file is returned. Supports arbitrary directory structures and file nesting.
@@ -104,21 +121,49 @@ class FileSystemLoader:
 
     def get_source(self, name: str) -> tuple[str, str]:
         """Load template source from filesystem."""
-        for base, base_resolved in zip(self._paths, self._resolved_bases, strict=True):
-            path = base / name
-            try:
-                resolved = path.resolve()
-                resolved.relative_to(base_resolved)
-            except ValueError:
-                raise TemplateNotFoundError(
-                    f"Template '{name}' attempts path traversal outside search path"
-                ) from None
-            if path.is_file():
-                return path.read_text(self._encoding), str(path)
+        source, filename, _ = self._get_source_with_probe(name)
+        return source, filename
+
+    def _get_source_with_probe(self, name: str) -> tuple[str, str, FileProbe]:
+        """Keep the stat from before the read, even if compilation takes time."""
+        info = self._resolve_file(name, required=True)
+        if info is not None:
+            return Path(info[0]).read_text(self._encoding), info[0], info
 
         raise TemplateNotFoundError(
             f"Template '{name}' not found in: {', '.join(str(p) for p in self._paths)}"
         )
+
+    def resolve_filename(self, name: str) -> str | None:
+        """Return the file that get_source() would load, without reading it.
+
+        Kida's template cache calls this to notice when a higher-priority search
+        path gains (or loses) a file with the same name. Returns None when no
+        search path has the file.
+        """
+        winner = self._resolve_file(name)
+        return winner[0] if winner is not None else None
+
+    def _resolve_file(self, name: str, *, required: bool = False) -> FileProbe | None:
+        """Return the winning filename, file stamp and size from one file check."""
+        for base, base_resolved in zip(self._paths, self._resolved_bases, strict=True):
+            path = base / name
+            try:
+                path.resolve().relative_to(base_resolved)
+            except ValueError:
+                if required:
+                    raise TemplateNotFoundError(
+                        f"Template '{name}' attempts path traversal outside search path"
+                    ) from None
+                return None
+            try:
+                st = path.stat()
+            except OSError:
+                # Like Path.is_file(), continue searching on unreadable entries.
+                continue
+            if stat.S_ISREG(st.st_mode):
+                return str(path), file_stamp(st), st.st_size
+        return None
 
     def list_templates(self) -> list[str]:
         """Recursively list supported templates as sorted relative POSIX paths.
@@ -249,14 +294,55 @@ class ChoiceLoader:
 
     def get_source(self, name: str) -> tuple[str, str | None]:
         """Try each loader in order, return first match."""
+        source, filename, _ = self._get_source_with_probe(name)
+        return source, filename
+
+    def _get_source_with_probe(self, name: str) -> tuple[str, str | None, FileProbe | None]:
         for loader in self._loaders:
             try:
-                return loader.get_source(name)
+                if type(loader) is FileSystemLoader:
+                    return loader._get_source_with_probe(name)
+                source, filename = loader.get_source(name)
+                return source, filename, None
             except TemplateNotFoundError:
                 continue
         raise TemplateNotFoundError(
             f"Template '{name}' not found in any of {len(self._loaders)} loaders"
         )
+
+    def resolve_filename(self, name: str) -> str | None:
+        """Return the file of the first child loader that has the name.
+
+        Returns None when the winning child is not file-backed or cannot say,
+        so callers fall back to comparing source text.
+        """
+        return self._resolve_for_reload(name)[0]
+
+    def _resolve_for_reload(self, name: str) -> tuple[str | None, FileProbe | None]:
+        """Keep the winning stat only when all candidates so far are built-in files.
+
+        A custom or virtual loader can change its answer between calls, even
+        when the fallback file has not changed.
+        """
+        files_only = True
+        for loader in self._loaders:
+            if files_only and type(loader) is FileSystemLoader:
+                info = loader._resolve_file(name)
+                if info is not None:
+                    return info[0], info
+                continue
+            files_only = False
+            resolver = getattr(loader, "resolve_filename", None)
+            if resolver is not None:
+                found = resolver(name)
+                if found is not None:
+                    return str(found), None
+                continue
+            try:
+                return loader.get_source(name)[1], None
+            except TemplateNotFoundError:
+                continue
+        return None, None
 
     def list_templates(self) -> list[str]:
         """Merge template lists from all loaders (deduplicated, sorted)."""
@@ -410,15 +496,41 @@ class PackageLoader:
             raise TemplateNotFoundError(
                 f"Template '{name}' not found in package "
                 f"'{self._package_name}/{self._package_path}'"
+                f"{self._missing_root_hint(root)}"
             ) from None
 
         # Provide a meaningful filename for error messages
         filename = f"{self._package_name}/{self._package_path}/{name}"
         return source, filename
 
+    def _missing_root_hint(self, root: importlib.resources.abc.Traversable) -> str:
+        """Explain a missing template directory, which usually means uncollected data."""
+        try:
+            present = root.is_dir()
+        except OSError, TypeError:
+            present = False
+        if present:
+            return ""
+        return (
+            f". The package's '{self._package_path}' directory is missing or unreadable."
+            " In a frozen app (PyInstaller or similar), collect the package's data"
+            " files so its templates are part of the frozen layout."
+        )
+
     def list_templates(self) -> list[str]:
-        """List all templates in the package directory."""
+        """List all templates in the package directory.
+
+        Raises:
+            TemplateNotFoundError: If the package's template directory is
+                missing or unreadable, for example because a frozen app did
+                not collect the package's data files.
+        """
         root = self._get_root()
+        hint = self._missing_root_hint(root)
+        if hint:
+            raise TemplateNotFoundError(
+                f"No templates found in package '{self._package_name}/{self._package_path}'{hint}"
+            )
         return sorted(self._walk(root, ""))
 
     def _walk(self, traversable: importlib.resources.abc.Traversable, prefix: str) -> list[str]:
@@ -480,6 +592,8 @@ class FunctionLoader:
             string, ``(source, filename)`` tuple, or ``None``.
 
     Raises:
+        TypeError: If ``load_func`` is not callable or cannot be called as
+            ``load_func(name)``.
         TemplateNotFoundError: If ``load_func`` returns ``None``
 
     Thread-Safety:
@@ -492,6 +606,7 @@ class FunctionLoader:
         self,
         load_func: Callable[[str], str | tuple[str, str | None] | None],
     ):
+        validate_load_func(load_func)
         self._load_func = load_func
 
     def get_source(self, name: str) -> tuple[str, str | None]:

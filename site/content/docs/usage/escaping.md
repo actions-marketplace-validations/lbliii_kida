@@ -1,6 +1,6 @@
 ---
-title: Escaping
-description: HTML and Markdown escaping plus safe content handling
+title: "Escape HTML and Markdown in Kida templates"
+description: "Check how escaping changes rendered values and when a template can safely accept preformatted content."
 draft: false
 weight: 30
 lang: en
@@ -15,24 +15,36 @@ keywords:
 - markup
 - safe
 icon: shield
+nav_title: "Escaping"
 ---
 
-# Escaping
+# Escape HTML and Markdown in Kida templates
 
-Kida auto-escapes output by default. HTML mode protects browser output from injection, Markdown mode protects CI reports and comments from accidental formatting, and terminal mode sanitizes ANSI control sequences.
+Keep the tags in your template and pass plain text to `render()`.
+In HTML text, Kida escapes characters that a browser would interpret as markup.
+Other output formats have their own rules for [Markdown](#markdown-autoescape)
+and [terminal control sequences](/docs/usage/terminal-rendering/).
 
 ## Autoescape
 
 With `autoescape=True` (default), output is HTML-escaped:
 
 ```python
-env = Environment(autoescape=True)
-template = env.from_string("{{ content }}")
-html = template.render(content="<script>alert('xss')</script>")
-# Output: &lt;script&gt;alert('xss')&lt;/script&gt;
+from kida import Environment
+
+env = Environment()
+source = "<li>{{ name }}</li>"
+row = env.from_string(source)
+print(row.render(name="<b>Soup</b>"))
+# <li>&lt;b&gt;Soup&lt;/b&gt;</li>
 ```
 
-Special characters are replaced:
+The browser displays the tags as text. For bold text, use
+`<li><b>{{ name }}</b></li>` and pass `name="Soup"`. Keep autoescaping on.
+HTML escaping alone cannot validate a URL or make arbitrary text safe
+inside JavaScript or CSS. See the [security guide](/docs/advanced/security/).
+
+Kida replaces these characters in HTML text.
 
 | Character | Escaped |
 |-----------|---------|
@@ -177,7 +189,7 @@ const data = {{ user_data | tojson }};
 </script>
 ```
 
-Untrusted or attacker-controlled data can contain `</script>` (or `<`) and **close the script element early**, which breaks parsing and can enable XSS. Prefer `<script type="application/json">` plus `JSON.parse` on `textContent`, or serve JSON from an endpoint, instead of inlining raw `tojson` output in executable script for untrusted content.
+The default `tojson` output escapes `<`, `>`, `&` and `'` as `\u003c`, `\u003e`, `\u0026` and `\u0027`, so attacker-controlled data cannot close the script element (`</script>`) or open an HTML comment (`<!--<script>`). JSON parsers decode the escapes back to the original text. For data you do not control, `<script type="application/json">` plus `JSON.parse` on `textContent` is still the most defensive layout.
 
 ### JSON in HTML attributes
 
@@ -194,7 +206,7 @@ Use `tojson(attr=true)` so the JSON is HTML-entity-encoded (`"` → `&quot;`, et
 <div x-data="{{ config | tojson(attr=true) }}">
 ```
 
-Alternatively, keep default `tojson` and wrap the attribute in single quotes, or put JSON in `<script type="application/json">` and read it from script.
+Alternatively, keep default `tojson` and wrap the attribute in single quotes (the default output escapes `'`, so it cannot end the attribute), or put JSON in `<script type="application/json">` and read it from script.
 
 ## Security Best Practices
 

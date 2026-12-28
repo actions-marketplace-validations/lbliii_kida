@@ -1,0 +1,86 @@
+presentation:
+  layout: docs
+  overrides: [assembly]
+brand: true
+site:
+  name: Kida
+  tagline: Render HTML with Python
+  description: Turn Python data into escaped HTML and reuse markup across pages.
+  mark: K
+  home:
+    cta_primary:
+      label: Render a menu
+      href: /docs/get-started/
+    cta_secondary:
+      label: Compare Jinja macros
+      href: /docs/tutorials/component-comparison/
+  navigation:
+    documentation:
+      menu_label: Documentation
+      dropdown_href: /docs/
+      overview:
+        href: /docs/
+        kicker: Explore
+        title: Kida
+        blurb: Render a menu, share a layout or look up a method.
+      links:
+      - href: /docs/get-started/
+        label: Render a menu
+        blurb: Change a dish and fix a missing variable.
+        icon: book-open
+      - href: /docs/tutorials/component-comparison/
+        label: Compare Jinja macros
+        blurb: Compare arguments, slots and validation.
+        icon: code
+      - href: /product/
+        label: Components
+        blurb: Reuse markup and check calls.
+        icon: layers
+      - href: /use-cases/
+        label: Use cases
+        blurb: Follow a task from example to result.
+        icon: code
+    develop:
+      menu_label: Tools
+      dropdown_href: /develop/
+      overview:
+        href: /develop/
+        kicker: Kida
+        title: Documentation tools
+        blurb: Explore the catalog and machine-readable reference.
+      links:
+      - href: /develop/
+        label: Catalog and exports
+        blurb: Find Markdown, search and agent resources.
+        icon: code
+# Open the docs overview on the install and quickstart links, even when
+# another section has a lower content weight.
+catalog:
+  sections:
+  - id: get-started
+  append_unlisted: true
+
+mounts:
+- id: kida
+  label: Kida
+  content_root: content
+  default: true
+  extensions: [.md]
+
+# Product views also need explicit routes when using a frozen catalog.
+overrides:
+  product: views/showcase.html
+  product/components: views/showcase.html
+  product/checks: views/showcase.html
+  use-cases: views/showcase.html
+  use-cases/migration: views/showcase.html
+  use-cases/reviews: views/showcase.html
+  use-cases/reports: views/showcase.html
+theme:
+  fonts:
+    sans: Inter
+    display: Outfit
+  effects:
+    code: flat
+    cards: flat
+    hero: wash

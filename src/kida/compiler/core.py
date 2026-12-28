@@ -137,6 +137,7 @@ class Compiler(
         "_async_mode",
         "_block_counter",
         "_block_has_append_rebind",
+        "_block_has_nested_dispatch",
         "_blocks",
         "_cached_pure_filters",
         "_ctx_override",
@@ -277,6 +278,7 @@ class Compiler(
         # Tracks whether current block compilation has _append rebinding
         # (set by _compile_capture, _compile_cache, etc.)
         self._block_has_append_rebind: bool = False
+        self._block_has_nested_dispatch = False
         # Node dispatch table — shared class-level unbound functions, resolved once
         self._node_dispatch: dict[str, Callable] = type(self)._ensure_dispatch()
 
@@ -664,10 +666,12 @@ class Compiler(
         )
 
         self._block_has_append_rebind = False
+        self._block_has_nested_dispatch = False
         sync_block = self._make_block_function(name, block_node)
         mode_plan = plan_block_render_modes(
             is_region=isinstance(block_node, Region),
             rebinds_append=self._block_has_append_rebind,
+            nested_dispatch=self._block_has_nested_dispatch,
             template_has_regions=template_has_regions,
             template_has_async=self._has_async,
         )
@@ -747,12 +751,17 @@ class Compiler(
         ):
             return None
 
-        # Preamble: scope stack, buf, _append, _e, _s, _acc (needed by imports/globals)
+        # Preamble matches expression compilation: name lookups emit _ls(...),
+        # the LOAD_FAST alias for _lookup_scope. Constant lets never call it,
+        # so a missing alias only shows up for lets that read context or
+        # filters (``{% let n = xs | length %}``) and then breaks every
+        # render_block, not just blocks that mention the name.
         profiling = self._env.enable_profiling
         body_stmts: list[ast.stmt] = self._make_runtime_preamble(
             include_scope_stack=True,
             include_escape_str=True,
             include_getattr=True,
+            include_lookup_scope=True,
             include_buf_append=True,
             include_acc=profiling,
             acc_none=True,
@@ -1068,22 +1077,31 @@ class Compiler(
         return collect_variable_references(nodes)
 
     def _emit_cache_assignments(self, names: set[str]) -> list[ast.stmt]:
-        """Emit _cv_name = _ls(ctx, _scope_stack, 'name') for each cached variable."""
-        return [
-            ast.Assign(
-                targets=[ast.Name(id=f"_cv_{name}", ctx=ast.Store())],
-                value=ast.Call(
-                    func=ast.Name(id="_ls", ctx=ast.Load()),
-                    args=[
-                        ast.Name(id="ctx", ctx=ast.Load()),
-                        ast.Name(id="_scope_stack", ctx=ast.Load()),
-                        ast.Constant(value=name),
-                    ],
-                    keywords=[],
-                ),
+        """Emit _cv_name = _ls(ctx, _scope_stack, 'name') for each cached variable.
+
+        Each lookup is preceded by a line marker for the variable's first read, so an
+        UndefinedError raised by the hoisted lookup still names the right line.
+        """
+        first_lines: dict[str, int] = getattr(names, "first_lines", {})
+        stmts: list[ast.stmt] = []
+        for name in sorted(names):
+            if name in first_lines:
+                stmts.append(make_line_marker(first_lines[name]))
+            stmts.append(
+                ast.Assign(
+                    targets=[ast.Name(id=f"_cv_{name}", ctx=ast.Store())],
+                    value=ast.Call(
+                        func=ast.Name(id="_ls", ctx=ast.Load()),
+                        args=[
+                            ast.Name(id="ctx", ctx=ast.Load()),
+                            ast.Name(id="_scope_stack", ctx=ast.Load()),
+                            ast.Constant(value=name),
+                        ],
+                        keywords=[],
+                    ),
+                )
             )
-            for name in sorted(names)
-        ]
+        return stmts
 
     @staticmethod
     def _is_append_constant(stmt: ast.stmt) -> str | None:

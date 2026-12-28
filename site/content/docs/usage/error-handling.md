@@ -1,6 +1,6 @@
 ---
-title: Error Handling
-description: Template errors, debugging, and stack traces
+title: "Catch Kida rendering errors in Python"
+description: "Read a template traceback and decide how an application will handle loading and rendering failures."
 draft: false
 weight: 40
 lang: en
@@ -14,9 +14,10 @@ keywords:
 - exceptions
 - stack traces
 icon: alert-triangle
+nav_title: "Error Handling"
 ---
 
-# Error Handling
+# Catch Kida rendering errors in Python
 
 Kida provides clear error messages with source locations, error codes, and actionable hints.
 
@@ -230,6 +231,7 @@ that categorize the diagnostic and link to documentation:
 | `K-RUN-015` | Runtime | Template not compiled |
 | `K-RUN-016` | Runtime | No loader configured |
 | `K-RUN-017` | Runtime | Not in render context |
+| `K-RUN-018` | Runtime | Size limit exceeded |
 | `K-TPL-001` | Template | Template not found |
 | `K-TPL-002` | Template | Template syntax error |
 | `K-TPL-003` | Template | Circular macro import |
@@ -313,6 +315,57 @@ except UndefinedError as exc:
 
 The diagnostic payload stores plain strings. HTML, Markdown, and terminal
 escaping happen only in the final renderer.
+
+## Machine-Readable Errors
+
+Agents, editors, and checkers such as Plume can read errors as data instead of
+parsing the human message. `kida.error_report.error_to_dict()` returns a
+JSON-serializable dict for any Kida error, including lexer errors:
+
+```python
+from kida.error_report import error_to_dict
+
+try:
+    template.render()
+except Exception as e:
+    report = error_to_dict(e)
+    # {"schema": "kida.error/1", "code": "K-RUN-001", "message": ...,
+    #  "file": "base.html", "line": 42, "column": 7, "hint": ...,
+    #  "hints": [...], "excerpt": [{"line": 42, "text": "..."}], "docs_url": ...}
+```
+
+`line` is 1-based and `column` is 0-based. Strings never contain ANSI codes.
+
+From the command line, `kida render TEMPLATE --error-format json` writes the
+same object to stderr when rendering fails.
+
+## Colors in Error Messages
+
+Error messages are colored only when stderr is a terminal and `NO_COLOR` is
+unset. When stderr is redirected or captured, messages are plain text, even if
+`FORCE_COLOR` is set, so logs and agents never see raw escape codes.
+
+## Logging
+
+Kida logs operational events through the standard `logging` module and stays
+silent until the host configures logging:
+
+| Logger | Level | Event |
+| --- | --- | --- |
+| `kida.compile` | DEBUG | a template was compiled, with its duration |
+| `kida.cache` | DEBUG | template cache hit or miss (memory and bytecode caches) |
+| `kida.render` | WARNING | a render took longer than `KIDA_SLOW_RENDER_MS` (default 100) |
+
+Records carry structured attributes (`kida_event`, `template`, `cache`,
+`result`, `duration_ms`) for JSON formatters. They never include template
+source or context values.
+
+```python
+import logging
+
+logging.basicConfig(level=logging.DEBUG)
+logging.getLogger("kida").setLevel(logging.DEBUG)
+```
 
 ## Source Snippets
 

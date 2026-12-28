@@ -54,7 +54,7 @@ from enum import Enum, auto
 from functools import lru_cache
 from typing import TYPE_CHECKING, ClassVar, final
 
-from kida._types import Token, TokenType
+from kida.tokens import Token, TokenType
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -151,9 +151,11 @@ class LexerError(Exception):
         error_line = lines[self.lineno - 1] if self.lineno <= len(lines) else ""
         pointer = " " * self.col_offset + "^"
 
+        filename = getattr(self, "filename", None)
+        location = f"{filename}:{self.lineno}" if filename else f"line {self.lineno}"
         msg = f"""
 Lexer Error: {self.message}
-  --> line {self.lineno}:{self.col_offset}
+  --> {location}:{self.col_offset}
    |
  {self.lineno:>3} | {error_line}
    | {pointer}

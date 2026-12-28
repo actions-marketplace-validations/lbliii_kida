@@ -25,12 +25,17 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
+import weakref
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Literal
 
 from kida.environment.filters import DEFAULT_FILTERS
+from kida.environment.loaders import ChoiceLoader, FileSystemLoader, file_stamp
+from kida.environment.protocols import validate_filter, validate_loader, validate_test
 from kida.environment.registry import FilterRegistry
 from kida.environment.tests import DEFAULT_TESTS
 from kida.exceptions import (
@@ -38,15 +43,33 @@ from kida.exceptions import (
     TemplateNotFoundError,
     TemplateSyntaxError,
 )
-from kida.lexer import Lexer, LexerConfig
+from kida.lexer import Lexer, LexerConfig, LexerError
+from kida.observability import (
+    compile_logging_enabled,
+    log_cache,
+    log_compile,
+)
 from kida.template import Template
+from kida.template.introspection import metadata_chain, overlay_metadata
 from kida.utils.lru_cache import LRUCache
+from kida.utils.safe_ops import (
+    DEFAULT_MAX_INT_BITS,
+    DEFAULT_MAX_SEQUENCE_SIZE,
+    fold_limits,
+    guard_size_filters,
+    make_arithmetic_guards,
+    validate_limit,
+)
 from kida.utils.template_keys import normalize_template_name, resolve_template_name
 
 
 def _identity_gettext(message: str) -> str:
     """Default gettext: return message unchanged."""
     return message
+
+
+# Same function object. ``{% trans %}`` folding compares it with ``is``.
+identity_gettext = _identity_gettext
 
 
 def _identity_ngettext(singular: str, plural: str, n: int) -> str:
@@ -99,12 +122,15 @@ def _emit_template_warnings(template_warnings: list[Any]) -> None:
     from kida.exceptions import (
         ComponentWarning,
         ErrorCode,
+        KidaWarning,
         MigrationWarning,
         PrecedenceWarning,
     )
 
     warning_categories = {
+        ErrorCode.BLOCK_NOT_IN_PARENT: KidaWarning,
         ErrorCode.COMPONENT_CALL_SIGNATURE: ComponentWarning,
+        ErrorCode.COMPONENT_DUPLICATE_DEFINITION: ComponentWarning,
         ErrorCode.JINJA2_SET_SCOPING: MigrationWarning,
     }
     for template_warning in template_warnings:
@@ -122,11 +148,52 @@ def _iter_nodes(root: Any) -> Any:
         yield from _iter_nodes(child)
 
 
+def _canonicalize_template_name(name: str) -> str:
+    """Normalize a precompile root name, including a leading ``./``."""
+    import posixpath
+
+    stripped = name.strip().replace("\\", "/")
+    if stripped.startswith("./") and ".." not in stripped.split("/"):
+        normalized = posixpath.normpath(stripped)
+        if normalized in {"", "."} or normalized.startswith("../"):
+            raise TemplateNotFoundError(f"Relative path '{name}' does not name a template.")
+        return normalized
+    return resolve_template_name(name)
+
+
+def _static_template_dependencies(
+    ast: object, caller: str, *, extends_only: bool = False
+) -> list[str]:
+    """Return statically named include, extends, import, and embed targets."""
+    from kida.nodes.expressions import Const
+    from kida.nodes.structure import Embed, Extends, FromImport, Import, Include
+
+    names: list[str] = []
+    seen: set[str] = set()
+    for node in _iter_nodes(ast):
+        if not isinstance(node, (Include, Extends, Import, FromImport, Embed)):
+            continue
+        if extends_only and not isinstance(node, Extends):
+            continue
+        template = node.template
+        if not isinstance(template, Const) or not isinstance(template.value, str):
+            continue
+        try:
+            resolved = resolve_template_name(template.value, caller=caller)
+        except TemplateNotFoundError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            names.append(resolved)
+    return names
+
+
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from kida.analysis.metadata import TemplateMetadata, TemplateStructureManifest
-    from kida.bytecode_cache import BytecodeCache
+    from kida.bytecode_cache import BytecodeCache, PrecompileReport
+    from kida.environment.loaders import FileProbe, FileStamp
     from kida.environment.protocols import Loader
     from kida.environment.terminal import TerminalCaps
     from kida.extensions import Extension
@@ -150,6 +217,21 @@ DEFAULT_FRAGMENT_TTL = 300.0  # seconds
 logger = logging.getLogger(__name__)
 
 
+# One inheritance walk only. Never publish probes on an environment or template.
+type _FileProbes = dict[str, tuple[object, Template, FileProbe]]
+
+
+@dataclass(frozen=True, slots=True)
+class _StructureEntry:
+    """A report and the exact compiled revisions it describes, without pinning them."""
+
+    manifest: TemplateStructureManifest
+    revisions: tuple[weakref.ref[Template], ...]
+    # The public manifest is frozen but its block_hashes dict can still be edited.
+    hashes: MappingProxyType[str, str]
+    direct_lookup: bool
+
+
 @dataclass
 class Environment:
     """Central configuration and template management hub.
@@ -171,6 +253,9 @@ class Environment:
         cache_size: Maximum compiled templates to cache (default: 400)
         fragment_cache_size: Maximum `{% cache %}` fragment entries (default: 1000)
         fragment_ttl: Fragment cache TTL in seconds (default: 300.0)
+        duplicate_definitions: What to do when one template binds the same component
+            name twice: "error" (default, K-CMP-003 compile error naming both sites),
+            "warn" (template warning, last binding wins) or "ignore" (old behavior)
         bytecode_cache: Persistent bytecode cache configuration:
             - None (default): Auto-enabled for FileSystemLoader
             - False: Explicitly disabled
@@ -295,6 +380,14 @@ class Environment:
     max_extends_depth: int = 50  # Maximum {% extends %} chain depth
     max_include_depth: int = 50  # Maximum {% include %}/{% embed %} depth
 
+    # Arithmetic size guards (DoS protection). `**`, `*`, `+`/`~` and `range()`
+    # raise SizeLimitError before building a value past these limits, whether the
+    # operands are literals or arrive through the render context. None turns a
+    # limit off. Read when a template is compiled: set them when you create the
+    # Environment, or call clear_cache() after changing them.
+    max_int_bits: int | None = DEFAULT_MAX_INT_BITS  # Widest integer a template may build
+    max_sequence_size: int | None = DEFAULT_MAX_SEQUENCE_SIZE  # Longest str/list/range
+
     # Call-site validation (RFC: typed-def-parameters)
     # When True, validate {% call %} and {{ func() }} sites against {% def %}
     # signatures at compile time. Reports warnings for unknown params, missing
@@ -390,18 +483,33 @@ class Environment:
     # Filters and tests (copy-on-write)
     _filters: dict[str, Callable[..., Any]] = field(default_factory=lambda: DEFAULT_FILTERS.copy())
     _tests: dict[str, Callable[..., bool]] = field(default_factory=lambda: DEFAULT_TESTS.copy())
+    # Appended last so positional Environment(...) calls keep their meaning.
+    # What to do when one template binds the same component name twice
+    # ({% def %} twice, a def plus an import, or imports from two templates).
+    # "error" (default) raises TemplateSyntaxError naming both sites;
+    # "warn" records a K-CMP-003 template warning; "ignore" keeps the old
+    # silent last-binding-wins behavior.
+    duplicate_definitions: Literal["error", "warn", "ignore"] = "error"
 
     # Template cache (LRU with size limit)
     _cache: LRUCache[str, Template] = field(init=False)
     _fragment_cache: LRUCache[str, str] = field(init=False)
     # Source hashes for cache invalidation (template_name -> source_hash)
     _template_hashes: dict[str, str] = field(init=False, default_factory=dict)
-    # File mtimes for fast stale check (filename -> mtime_ns); skip hash when mtime unchanged
-    _template_mtimes: dict[str, int] = field(init=False, default_factory=dict)
-    # Shared analysis cache (template_name -> TemplateMetadata)
-    # Prevents redundant analysis when multiple templates include the same partial
-    _analysis_cache: dict[str, TemplateMetadata] = field(init=False, default_factory=dict)
-    _structure_manifest_cache: dict[str, TemplateStructureManifest] = field(
+    # Compare the entire file stamp and size before skipping a source hash.
+    _template_mtimes: dict[str, FileStamp] = field(init=False, default_factory=dict)
+    _template_sizes: dict[str, int] = field(init=False, default_factory=dict)
+    # name -> {imported template name: the Template object this one was checked against}
+    _template_deps: dict[str, dict[str, Any]] = field(init=False, default_factory=dict)
+    _stale_check_stack: set[str] = field(init=False, default_factory=set, repr=False)
+    # Templates whose imported signatures are being collected right now. Two templates
+    # that import each other would otherwise compile each other forever.
+    _collecting_imports: set[str] = field(init=False, default_factory=set, repr=False)
+    # A name can outlive its loaded template. Do not retain evicted templates.
+    _analysis_cache: dict[str, tuple[weakref.ref[Template], TemplateMetadata]] = field(
+        init=False, default_factory=dict
+    )
+    _structure_manifest_cache: dict[str, _StructureEntry] = field(
         init=False,
         default_factory=dict,
     )
@@ -420,8 +528,19 @@ class Environment:
     _filtered_globals: dict[str, Any] | None = field(init=False, default=None, repr=False)
     _filtered_globals_source: dict[str, Any] | None = field(init=False, default=None, repr=False)
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Registration only. The name compare stays off the render path;
+        # signature inspection runs when a loader is configured.
+        if name == "loader" and value is not None:
+            validate_loader(value)
+        object.__setattr__(self, name, value)
+
     def __post_init__(self) -> None:
         """Initialize derived configuration."""
+        validate_limit("max_int_bits", self.max_int_bits)
+        validate_limit("max_sequence_size", self.max_sequence_size)
+        if self.max_sequence_size is not None:
+            self._install_size_guards(self.max_sequence_size)
         self._lexer_config = LexerConfig(
             block_start=self.block_start,
             block_end=self.block_end,
@@ -498,6 +617,14 @@ class Environment:
         self._gettext = self.globals.get("_", _identity_gettext)
         self._ngettext = self.globals.get("_n", _identity_ngettext)
 
+    def _install_size_guards(self, max_size: int) -> None:
+        """Swap the stock `range` global and size-taking filters for guarded versions."""
+        if self.globals.get("range") is range:
+            self.globals["range"] = make_arithmetic_guards(
+                self.max_int_bits, self.max_sequence_size
+            ).range
+        guard_size_filters(self._filters, DEFAULT_FILTERS, max_size)
+
     def _init_extensions(self) -> None:
         """Initialize registered extensions."""
 
@@ -539,9 +666,12 @@ class Environment:
                 diagnostic_namespaces[namespace] = type(ext).__name__
 
             # Register filters, tests, globals
+            owner = type(ext).__name__
             for name, func in ext.get_filters().items():
+                validate_filter(name, func, owner=owner)
                 self._filters[name] = func
             for name, func in ext.get_tests().items():
+                validate_test(name, func, owner=owner)
                 self._tests[name] = func
             self.globals.update(ext.get_globals())
 
@@ -567,9 +697,21 @@ class Environment:
         are resolved. Dynamic imports and templates that fail to load are
         skipped so validation remains conservative.
         """
+        imported: dict[str, Any] = {}
+        if current_name is not None:
+            self._collecting_imports.add(current_name)
+        try:
+            self._collect_imported_defs_into(ast, current_name, imported)
+        finally:
+            if current_name is not None:
+                self._collecting_imports.discard(current_name)
+        return imported
+
+    def _collect_imported_defs_into(
+        self, ast: TemplateNode, current_name: str | None, imported: dict[str, Any]
+    ) -> None:
         from kida.nodes import Const, FromImport
 
-        imported: dict[str, Any] = {}
         for node in _iter_nodes(ast):
             if not isinstance(node, FromImport):
                 continue
@@ -578,6 +720,8 @@ class Environment:
             template_name = node.template.value
             if current_name is not None and template_name == current_name:
                 continue
+            if template_name in self._collecting_imports:
+                continue  # circular import: its signatures are not known yet
             try:
                 template = self.get_template(template_name)
             except TemplateError as exc:
@@ -593,7 +737,178 @@ class Environment:
                 def_meta = meta.get(original)
                 if def_meta is not None:
                     imported[alias or original] = def_meta
-        return imported
+
+    def _import_source_label(self, source: str | None, caller: str | None) -> str:
+        """Name an imported template, with the file the loader resolves it to when known."""
+        if source is None or source == "<dynamic>":
+            return "a dynamically named template"
+        try:
+            resolved = resolve_template_name(source, caller=caller)
+        except TemplateNotFoundError:
+            return f"'{source}'"
+        filename: str | None = None
+        loader = self.loader
+        if loader is not None:
+            try:
+                resolver = getattr(loader, "resolve_filename", None)
+                filename = (
+                    resolver(resolved) if resolver is not None else loader.get_source(resolved)[1]
+                )
+            except TemplateError:
+                filename = None
+        return f"'{resolved}' ({filename})" if filename else f"'{resolved}'"
+
+    def _check_duplicate_definitions(
+        self,
+        ast: TemplateNode,
+        name: str | None,
+        filename: str | None,
+        source: str | None,
+    ) -> list[Any]:
+        """Report component names this template binds twice, per duplicate_definitions."""
+        mode = self.duplicate_definitions
+        if mode == "ignore":
+            return []
+        if mode not in ("error", "warn"):
+            raise ValueError(
+                f"duplicate_definitions must be 'error', 'warn' or 'ignore', got {mode!r}"
+            )
+        from kida.environment.duplicate_definitions import (
+            DefinitionSite,
+            find_duplicate_definitions,
+        )
+        from kida.exceptions import ErrorCode, TemplateSyntaxError, TemplateWarning
+
+        duplicates = find_duplicate_definitions(ast)
+        if not duplicates:
+            return []
+
+        where = filename or name or "<template>"
+
+        def label(site: DefinitionSite) -> str:
+            if site.kind == "from-import":
+                source_label = self._import_source_label(site.source, name)
+                return f"imported from {source_label} at line {site.lineno}"
+            if site.kind == "import":
+                source_label = self._import_source_label(site.source, name)
+                return f"imported as a module from {source_label} at line {site.lineno}"
+            return site.describe()
+
+        results: list[Any] = []
+        for dup in duplicates:
+            message = (
+                f"Component '{dup.name}' is bound twice in {where}: "
+                f"{label(dup.first)}, then {label(dup.second)}. "
+                f"The later binding replaces the earlier one, so the earlier "
+                f"definition is silently ignored."
+            )
+            suggestion = (
+                f"Rename one of them, or import with an alias "
+                f"({{% from ... import {dup.name} as other_name %}}). "
+                f"Set Environment(duplicate_definitions='warn') to downgrade this to a warning."
+            )
+            if mode == "error":
+                err = TemplateSyntaxError(
+                    f"{message} {suggestion}",
+                    lineno=dup.second.lineno,
+                    name=name,
+                    filename=filename,
+                    source=source,
+                )
+                err.code = ErrorCode.COMPONENT_DUPLICATE_DEFINITION
+                raise err
+            results.append(
+                TemplateWarning(
+                    code=ErrorCode.COMPONENT_DUPLICATE_DEFINITION,
+                    message=message,
+                    template_name=name,
+                    lineno=dup.second.lineno,
+                    suggestion=suggestion,
+                )
+            )
+        return results
+
+    def _inherited_block_names(self, start: str, child: str | None) -> set[str] | None:
+        """Every block name defined by the parent chain starting at start.
+
+        Returns None when the chain cannot be known: a parent uses a dynamic
+        extends, or its AST was not preserved. Cycles stop at the first repeat.
+        """
+        from kida.nodes import Block, Const, Extends
+
+        names: set[str] = set()
+        seen = {child} if child else set()
+        current: str | None = start
+        while current is not None and current not in seen:
+            seen.add(current)
+            ast = self.get_template(current).optimized_ast
+            if ast is None:
+                return None
+            body = getattr(ast, "body", ())
+            names.update(n.name for n in _iter_nodes(ast) if isinstance(n, Block))
+            extends = next((n for n in body if isinstance(n, Extends)), None)
+            if extends is None:
+                current = None
+            elif isinstance(extends.template, Const) and isinstance(extends.template.value, str):
+                current = extends.template.value
+            else:
+                return None
+        return names
+
+    def _check_orphan_blocks(self, ast: TemplateNode, name: str | None) -> list[Any]:
+        """Warn about {% block %} overrides that the parent template does not have.
+
+        A child that overrides a block its parent never defines renders nothing
+        for that block, with no error. This is the usual cause of an empty page
+        body after a typo or a rename in a layout. Only a literal
+        {% extends "x" %} is checked, and only when the parent loads.
+        """
+        from kida.exceptions import ErrorCode, TemplateWarning
+        from kida.nodes import Block, Const, Extends
+
+        body = getattr(ast, "body", ())
+        extends = next((n for n in body if isinstance(n, Extends)), None)
+        if extends is None or not isinstance(extends.template, Const):
+            return []
+        if not isinstance(extends.template.value, str):
+            return []
+        own = [n for n in body if isinstance(n, Block)]
+        if not own:
+            return []
+        parent_name = extends.template.value
+        if parent_name == name or parent_name in self._collecting_imports:
+            return []
+        if name is not None:
+            self._collecting_imports.add(name)
+        try:
+            try:
+                parent = self.get_template(parent_name)
+                parent_blocks = self._inherited_block_names(parent_name, name)
+            except TemplateError, TemplateNotFoundError:
+                return []
+        finally:
+            if name is not None:
+                self._collecting_imports.discard(name)
+        if parent_blocks is None:
+            return []
+        where = f"'{parent_name}'"
+        if parent.filename:
+            where += f" ({parent.filename})"
+        available = ", ".join(sorted(parent_blocks)) or "none"
+        return [
+            TemplateWarning(
+                code=ErrorCode.BLOCK_NOT_IN_PARENT,
+                message=(
+                    f"Block '{block.name}' overrides nothing: parent {where} has no block with "
+                    f"that name, so its content is never rendered. Parent blocks: {available}."
+                ),
+                template_name=name,
+                lineno=block.lineno,
+                suggestion="Rename the block to match the parent, or add it to the parent template.",
+            )
+            for block in own
+            if block.name not in parent_blocks
+        ]
 
     def _collect_component_call_warnings(
         self,
@@ -643,14 +958,15 @@ class Environment:
             - If bytecode_cache is False: disabled
             - If bytecode_cache is BytecodeCache: use it
             - If bytecode_cache is None and loader is FileSystemLoader:
-              auto-create cache in first search path's __pycache__/kida/
+              auto-create cache in first search path's __pycache__/kida/,
+              or in a per-user cache directory when Kida is frozen or that
+              location is not writable (see kida.environment.frozen)
 
         Returns:
             Resolved BytecodeCache or None if disabled/unavailable.
         """
 
         from kida.bytecode_cache import BytecodeCache
-        from kida.environment.loaders import FileSystemLoader
 
         # Explicit disable
         if self.bytecode_cache is False:
@@ -668,8 +984,13 @@ class Environment:
             # the working directory with garbage.
             if not first_path.is_absolute():
                 return None
-            # Use __pycache__/kida/ in first search path (follows Python convention)
-            cache_dir = first_path / "__pycache__" / "kida"
+            # Use __pycache__/kida/ in first search path (follows Python
+            # convention) unless frozen or read-only; then a per-user cache.
+            from kida.environment.frozen import auto_bytecode_cache_dir
+
+            cache_dir = auto_bytecode_cache_dir(first_path)
+            if cache_dir is None:
+                return None
             return BytecodeCache(cache_dir)
 
         # No auto-detection possible (DictLoader, no loader, etc.)
@@ -695,7 +1016,13 @@ class Environment:
         If *func* was decorated with :func:`kida.pure`, the filter is
         automatically registered as pure, enabling compile-time evaluation
         when all inputs are statically known.
+
+        Raises:
+            TypeError: If ``func`` is not callable or cannot accept the piped
+                value as its first positional argument. Callables whose
+                signature cannot be inspected are accepted.
         """
+        validate_filter(name, func)
         new_filters = self._filters.copy()
         new_filters[name] = func
         self._filters = new_filters
@@ -710,7 +1037,13 @@ class Environment:
         Args:
             name: Test name (used in templates as {% if x is name %})
             func: Test function returning bool
+
+        Raises:
+            TypeError: If ``func`` is not callable or cannot accept the tested
+                value as its first positional argument. Callables whose
+                signature cannot be inspected are accepted.
         """
+        validate_test(name, func)
         new_tests = self._tests.copy()
         new_tests[name] = func
         self._tests = new_tests
@@ -750,7 +1083,13 @@ class Environment:
 
         Example:
             >>> env.update_filters({"double": lambda x: x * 2, "triple": lambda x: x * 3})
+
+        Raises:
+            TypeError: If any filter is not callable or cannot accept the piped
+                value. No filter from this batch is published when one is rejected.
         """
+        for filter_name, func in filters.items():
+            validate_filter(filter_name, func)
         new_filters = self._filters.copy()
         new_filters.update(filters)
         self._filters = new_filters
@@ -763,7 +1102,13 @@ class Environment:
 
         Example:
             >>> env.update_tests({"positive": lambda x: x > 0, "negative": lambda x: x < 0})
+
+        Raises:
+            TypeError: If any test is not callable or cannot accept the tested
+                value. No test from this batch is published when one is rejected.
         """
+        for test_name, func in tests.items():
+            validate_test(test_name, func)
         new_tests = self._tests.copy()
         new_tests.update(tests)
         self._tests = new_tests
@@ -795,6 +1140,25 @@ class Environment:
             using hash comparison. If source changed, cache is invalidated and template
             is reloaded. This ensures templates reflect filesystem changes.
         """
+        return self._get_template(name, caller=caller)
+
+    def _chain_lookup(self) -> Callable[..., Template]:
+        """Share successful filesystem probes within a single inheritance walk."""
+        lookup = self.get_template
+        if (
+            not self.auto_reload
+            or type(self.loader) not in (FileSystemLoader, ChoiceLoader)
+            or getattr(lookup, "__func__", None) is not Environment.get_template
+        ):
+            return lookup
+
+        from functools import partial
+
+        return partial(self._get_template, probes={})
+
+    def _get_template(
+        self, name: str, *, caller: str | None = None, probes: _FileProbes | None = None
+    ) -> Template:
         if self.loader is None:
             from kida.exceptions import ErrorCode, TemplateRuntimeError
 
@@ -814,7 +1178,26 @@ class Environment:
         if not self.auto_reload:
             cached: Template | None = self._cache.get(name)
             if cached is not None:
+                log_cache("memory", "hit", name)
                 return cached
+
+        loader = self.loader
+        previous = None
+        file_info = None
+        if self.auto_reload and type(loader) is FileSystemLoader and name in self._cache:
+            # Probe only the built-in loader's immutable paths. File resolution
+            # and stat can block, so avoid serializing unrelated cache hits.
+            previous = self._cache.get(name)
+            if previous is not None:
+                saved = probes.get(name) if probes is not None else None
+                if saved and saved[0] is loader and saved[1] is previous:
+                    file_info = saved[2]
+                else:
+                    try:
+                        file_info = loader._resolve_file(name)
+                    except OSError:
+                        # Retry via the normal stale check and its source fallback.
+                        file_info = None
 
         with self._cache_lock:
             # Check cache (thread-safe LRU)
@@ -822,45 +1205,76 @@ class Environment:
             if cached is not None:
                 # With auto_reload=True, verify source hasn't changed
                 if self.auto_reload:
-                    if self._is_template_stale(name):
+                    # A concurrent invalidation or eviction may have replaced
+                    # this entry, even with identical name, size and mtime.
+                    if previous is not cached or self.loader is not loader:
+                        previous = None
+                        file_info = None
+                    if self._is_template_stale(name, previous, file_info, probes):
                         # Source changed - invalidate cache and reload
                         self._cache.delete(name)
                         self._template_hashes.pop(name, None)
                         self._template_mtimes.pop(name, None)
+                        self._template_sizes.pop(name, None)
+                        self._template_deps.pop(name, None)
                         self._analysis_cache.pop(name, None)  # Invalidate analysis cache
                     else:
                         # Source unchanged - return cached template
                         template: Template = cached
+                        log_cache("memory", "hit", name)
                         return template
                 else:
                     # auto_reload=False - return cached without checking
                     template = cached
+                    log_cache("memory", "hit", name)
                     return template
 
             # Load and compile
-            source, filename = self.loader.get_source(name)
+            log_cache("memory", "miss", name)
+            loader = self.loader
+            if type(loader) is FileSystemLoader or type(loader) is ChoiceLoader:
+                source, filename, load_info = loader._get_source_with_probe(name)
+            else:
+                source, filename = loader.get_source(name)
+                load_info = None
 
-            # Compute source hash for cache invalidation
-            from kida.bytecode_cache import hash_source
+            # A sealed precompiled cache is addressed by name and ABI tag.
+            # Hashing the source would defeat that load and is skipped.
+            use_precompiled = self._uses_precompiled_manifest()
+            source_hash: str | None
+            if use_precompiled:
+                source_hash = None
+            else:
+                from kida.bytecode_cache import hash_source
 
-            source_hash = hash_source(source)
+                source_hash = hash_source(source)
 
             template = self._compile(
                 source,
                 name,
                 filename,
                 static_context=self.static_context,
+                use_precompiled_manifest=use_precompiled,
             )
 
             # Update cache (LRU handles eviction)
             self._cache.set(name, template)
-            self._template_hashes[name] = source_hash
-            # Record mtime for fast stale checks (skip hash when mtime unchanged)
-            if filename is not None:
-                try:
-                    self._template_mtimes[name] = Path(filename).stat().st_mtime_ns
-                except OSError:
-                    self._template_mtimes.pop(name, None)
+            if source_hash is not None:
+                self._template_hashes[name] = source_hash
+                # A post-compile stat can describe a newer edit than the source
+                # just compiled. Use the built-in loader's pre-read observation.
+                if load_info is not None:
+                    self._template_mtimes[name] = load_info[1]
+                    self._template_sizes[name] = load_info[2]
+                elif filename is not None:
+                    try:
+                        st = Path(filename).stat()
+                        self._template_mtimes[name] = file_stamp(st)
+                        self._template_sizes[name] = st.st_size
+                    except OSError:
+                        self._template_mtimes.pop(name, None)
+                        self._template_sizes.pop(name, None)
+            self._record_template_deps(name, template)
 
             return template
 
@@ -888,6 +1302,127 @@ class Environment:
 
         root = aliases[alias_key].strip("/")
         return f"{root}/{alias_path}" if alias_path else root
+
+    def _uses_precompiled_manifest(self) -> bool:
+        """True when loads should trust a readonly manifest and skip hashing."""
+        cache = self._bytecode_cache
+        if cache is None or not cache.readonly or self.auto_reload:
+            return False
+        return cache.has_manifest
+
+    def precompile(
+        self,
+        names: Iterable[str] | None = None,
+        *,
+        cache: BytecodeCache | Path,
+    ) -> PrecompileReport:
+        """Compile reachable templates into ``cache`` and return a report.
+
+        ``names`` selects the roots. When it is omitted, every template the
+        loader lists is a root. Static ``include``, ``extends``, ``import``,
+        and ``embed`` targets are compiled too, including names written as
+        ``./file.html``. A syntax, decode, or missing-template error becomes
+        a row in the report. Other templates are still written. The cache
+        manifest lists only the successes, sorted, with no timestamps.
+
+        Args:
+            names: Template names to start from. ``None`` starts from
+                ``loader.list_templates()``.
+            cache: Writable :class:`~kida.bytecode_cache.BytecodeCache`, or a
+                directory path. A path creates a writable cache there.
+
+        Returns:
+            Report whose JSON form is also what ``kida compile`` prints.
+
+        Raises:
+            TemplateRuntimeError: If no loader is configured.
+            ValueError: If ``cache`` is readonly.
+            TypeError: If ``cache`` is not a cache or a path.
+        """
+        from kida.bytecode_cache import (
+            PRECOMPILE_SCHEMA,
+            BytecodeCache,
+            PrecompileEntry,
+            PrecompileReport,
+            hash_source,
+        )
+
+        if self.loader is None:
+            from kida.exceptions import ErrorCode, TemplateRuntimeError
+
+            raise TemplateRuntimeError(
+                "No loader configured",
+                code=ErrorCode.NO_LOADER,
+                suggestion="Pass a loader to Environment before precompile().",
+            )
+        if isinstance(cache, (str, Path)):
+            cache = BytecodeCache(Path(cache))
+        elif not isinstance(cache, BytecodeCache):
+            raise TypeError("cache must be a BytecodeCache or a path")
+        if cache.readonly:
+            raise ValueError(
+                "precompile requires a writable cache; "
+                "construct BytecodeCache without readonly=True"
+            )
+
+        roots = list(self.loader.list_templates()) if names is None else list(names)
+        queue: list[str] = []
+        seen: set[str] = set()
+        entries: list[PrecompileEntry] = []
+        for root_name in roots:
+            try:
+                canonical = _canonicalize_template_name(root_name)
+            except TemplateNotFoundError as exc:
+                if root_name not in seen:
+                    seen.add(root_name)
+                    entries.append(PrecompileEntry(name=root_name, error=str(exc)))
+                continue
+            if canonical not in seen:
+                queue.append(canonical)
+
+        while queue:
+            name = queue.pop(0)
+            if name in seen:
+                continue
+            seen.add(name)
+            try:
+                source, filename = self.loader.get_source(name)
+                template = self._compile(
+                    source,
+                    name,
+                    filename,
+                    static_context=self.static_context,
+                    bytecode_cache=cache,
+                )
+            except (TemplateError, OSError, UnicodeError) as exc:
+                entries.append(PrecompileEntry(name=name, error=str(exc)))
+                continue
+            source_hash = hash_source(source)
+            entries.append(PrecompileEntry(name=name, source_hash=source_hash))
+            ast = template.optimized_ast
+            if ast is None:
+                ast = self._prepare_template_ast(
+                    source,
+                    name,
+                    filename,
+                    static_context=self.static_context,
+                    should_escape=self.select_autoescape(name),
+                )
+            queue.extend(
+                dependency
+                for dependency in _static_template_dependencies(ast, name)
+                if dependency not in seen
+            )
+
+        entries.sort(key=lambda entry: entry.name)
+        cache.write_manifest(
+            [
+                (entry.name, entry.source_hash)
+                for entry in entries
+                if entry.error is None and entry.source_hash is not None
+            ]
+        )
+        return PrecompileReport(abi=cache.abi, templates=tuple(entries), schema=PRECOMPILE_SCHEMA)
 
     def from_string(
         self,
@@ -942,7 +1477,13 @@ class Environment:
         from kida.parser import Parser
 
         lexer = Lexer(source, self._lexer_config)
-        tokens = list(lexer.tokenize())
+        try:
+            tokens = list(lexer.tokenize())
+        except LexerError as exc:
+            # Lexer errors carry no template identity; attach it for diagnostics.
+            exc.filename = filename or name  # ty: ignore[unresolved-attribute]
+            exc.args = (exc._format_message(),)
+            raise
         parser = Parser(
             tokens,
             name,
@@ -955,7 +1496,8 @@ class Environment:
 
         from kida.compiler.partial_eval import eliminate_dead_code
 
-        ast = eliminate_dead_code(ast)
+        with fold_limits(self.max_int_bits, self.max_sequence_size):
+            ast = eliminate_dead_code(ast)
         if not static_context:
             return ast
 
@@ -969,14 +1511,76 @@ class Environment:
 
         from kida.utils.constants import PURE_FILTERS_ALL
 
-        return partial_evaluate(
-            ast,
-            static_context,
-            escape_func=escape_fn,
-            pure_filters=PURE_FILTERS_ALL | frozenset(self.pure_filters),
-            filter_callables=self._filters,
-            inline_components=self.inline_components,
+        with fold_limits(self.max_int_bits, self.max_sequence_size):
+            return partial_evaluate(
+                ast,
+                static_context,
+                escape_func=escape_fn,
+                pure_filters=PURE_FILTERS_ALL | frozenset(self.pure_filters),
+                filter_callables=self._filters,
+                inline_components=self.inline_components,
+            )
+
+    def _template_from_cached_artifact(
+        self,
+        artifact: Any,
+        source: str,
+        name: str | None,
+        filename: str | None,
+        *,
+        static_context: dict[str, Any] | None,
+        should_escape: bool,
+    ) -> Template:
+        """Build a template from a cache hit without calling the compiler."""
+        analysis_ast = artifact.ast if artifact.ast is not None else None
+        if (self.preserve_ast or self.validate_calls) and analysis_ast is None:
+            analysis_ast = self._prepare_template_ast(
+                source,
+                name,
+                filename,
+                static_context=static_context,
+                should_escape=should_escape,
+            )
+        validation_warnings = (
+            self._check_duplicate_definitions(analysis_ast, name, filename, source)
+            + self._check_orphan_blocks(analysis_ast, name)
+            + self._collect_component_call_warnings(analysis_ast, name)
+            if analysis_ast is not None
+            else []
         )
+        template = Template(
+            self,
+            artifact.code,
+            name,
+            filename,
+            optimized_ast=analysis_ast if self.preserve_ast else None,
+            source=source,
+            precomputed=artifact.precomputed,
+        )
+        stored_warnings = list(artifact.compiler_warnings or ())
+        all_warnings = validation_warnings + stored_warnings
+        template._compile_warnings = all_warnings
+        _emit_template_warnings(all_warnings)
+        return template
+
+    def _compile_ast(
+        self, ast: TemplateNode, name: str | None, filename: str | None
+    ) -> tuple[Any, Any, list[Any]]:
+        """Compile a prepared AST and return code, precomputed data, and warnings."""
+        from kida.compiler import Compiler
+
+        compiler = Compiler(self)
+        code = compiler.compile(ast, name, filename)
+        precomputed = compiler.precomputed or None
+        # Deduplicate warnings (body is compiled multiple times for sync/stream/async)
+        seen: set[tuple[Any, ...]] = set()
+        compile_warnings: list[Any] = []
+        for w in compiler.warnings:
+            key = (w.code, w.message, w.lineno)
+            if key not in seen:
+                seen.add(key)
+                compile_warnings.append(w)
+        return code, precomputed, compile_warnings
 
     def _compile(
         self,
@@ -985,6 +1589,8 @@ class Environment:
         filename: str | None,
         *,
         static_context: dict[str, Any] | None = None,
+        bytecode_cache: BytecodeCache | None = None,
+        use_precompiled_manifest: bool = False,
     ) -> Template:
         """Compile template source to Template object.
 
@@ -993,7 +1599,12 @@ class Environment:
 
         When ``static_context`` is provided, runs a partial evaluation pass
         before compilation to replace static expressions with constants.
+
+        ``bytecode_cache`` overrides the environment cache for this compile.
+        ``use_precompiled_manifest`` loads a readonly manifest by name and ABI
+        and does not hash ``source``.
         """
+        cache = self._bytecode_cache if bytecode_cache is None else bytecode_cache
         # Check bytecode cache first (for fast cold-start). Static context and
         # warning-affecting compiler configuration participate in the key.
         source_hash = None
@@ -1002,7 +1613,7 @@ class Environment:
             jinja2_compat_warnings=self.jinja2_compat_warnings,
         )
         should_escape = self.select_autoescape(name)
-        if self._bytecode_cache is not None and name is None:
+        if cache is not None and name is None:
             from kida.bytecode_cache import hash_source
 
             warn_key = hash_source(source)
@@ -1015,79 +1626,74 @@ class Environment:
                     "Pass name='my_template' to enable caching.",
                     stacklevel=3,
                 )
-        if self._bytecode_cache is not None and name is not None:
+        if use_precompiled_manifest and cache is not None and name is not None:
+            from kida.bytecode_cache import PrecompiledCacheError
+
+            try:
+                precompiled = cache.load_precompiled(name, context_hash=context_hash)
+            except PrecompiledCacheError:
+                if cache.on_mismatch != "recompile":
+                    raise
+            else:
+                log_cache("bytecode", "hit", name)
+                return self._template_from_cached_artifact(
+                    precompiled,
+                    source,
+                    name,
+                    filename,
+                    static_context=static_context,
+                    should_escape=should_escape,
+                )
+        if cache is not None and name is not None:
             from kida.bytecode_cache import hash_source
 
             source_hash = hash_source(source)
-            cached_artifact = self._bytecode_cache._get_artifact(
-                name, source_hash, context_hash=context_hash
-            )
+            cached_artifact = cache._get_artifact(name, source_hash, context_hash=context_hash)
             if cached_artifact is not None and cached_artifact.compiler_warnings is not None:
-                analysis_ast = (
-                    cast("TemplateNode", cached_artifact.ast)
-                    if cached_artifact.ast is not None
-                    else None
-                )
-                if (self.preserve_ast or self.validate_calls) and analysis_ast is None:
-                    analysis_ast = self._prepare_template_ast(
-                        source,
-                        name,
-                        filename,
-                        static_context=static_context,
-                        should_escape=should_escape,
-                    )
-                validation_warnings = (
-                    self._collect_component_call_warnings(analysis_ast, name)
-                    if analysis_ast is not None
-                    else []
-                )
-                template = Template(
-                    self,
-                    cached_artifact.code,
+                log_cache("bytecode", "hit", name)
+                return self._template_from_cached_artifact(
+                    cached_artifact,
+                    source,
                     name,
                     filename,
-                    optimized_ast=analysis_ast if self.preserve_ast else None,
-                    source=source,
-                    precomputed=cached_artifact.precomputed,
+                    static_context=static_context,
+                    should_escape=should_escape,
                 )
-                all_warnings = validation_warnings + list(cached_artifact.compiler_warnings)
-                template._compile_warnings = all_warnings
-                _emit_template_warnings(all_warnings)
-                return template
+            elif cache is not None and name is not None:
+                log_cache("bytecode", "miss", name)
 
-        ast = self._prepare_template_ast(
-            source,
-            name,
-            filename,
-            static_context=static_context,
-            should_escape=should_escape,
+        compile_started = time.perf_counter() if compile_logging_enabled() else 0.0
+        try:
+            ast = self._prepare_template_ast(
+                source,
+                name,
+                filename,
+                static_context=static_context,
+                should_escape=should_escape,
+            )
+            code, precomputed, compile_warnings = self._compile_ast(ast, name, filename)
+        except TemplateSyntaxError as exc:
+            # Compiler errors know their line but not the source text; keep it
+            # so diagnostics can show an excerpt.
+            if exc.source is None:
+                exc.source = source
+                exc.args = (exc._format_message(),)
+            raise
+
+        validation_warnings = (
+            self._check_duplicate_definitions(ast, name, filename, source)
+            + self._check_orphan_blocks(ast, name)
+            + self._collect_component_call_warnings(ast, name)
         )
-
-        validation_warnings = self._collect_component_call_warnings(ast, name)
 
         # Preserve AST for introspection if enabled
         optimized_ast = ast if self.preserve_ast else None
 
-        # Compile
-        from kida.compiler import Compiler
-
-        compiler = Compiler(self)
-        code = compiler.compile(ast, name, filename)
-        precomputed = compiler.precomputed or None
-        # Deduplicate warnings (body is compiled multiple times for sync/stream/async)
-        seen: set[tuple] = set()
-        compile_warnings = []
-        for w in compiler.warnings:
-            key = (w.code, w.message, w.lineno)
-            if key not in seen:
-                seen.add(key)
-                compile_warnings.append(w)
-
         # Cache compiler warnings with bytecode. Call-validation warnings are
         # intentionally recomputed because imported signatures can change
         # independently of this template's source hash.
-        if self._bytecode_cache is not None and name is not None and source_hash is not None:
-            self._bytecode_cache._set_artifact(
+        if cache is not None and name is not None and source_hash is not None:
+            cache._set_artifact(
                 name,
                 source_hash,
                 code,
@@ -1111,20 +1717,35 @@ class Environment:
         all_warnings = validation_warnings + compile_warnings
         _emit_template_warnings(all_warnings)
 
+        if compile_started:
+            log_compile(name, compile_started)
         return tmpl
 
-    def _is_template_stale(self, name: str) -> bool:
-        """Check if a cached template is stale (source changed).
+    def _is_template_stale(
+        self,
+        name: str,
+        cached_template: Template | None = None,
+        file_info: FileProbe | None = None,
+        probes: _FileProbes | None = None,
+    ) -> bool:
+        """Check if a cached template is stale.
 
-        Uses a two-tier check: mtime first (cheap stat call), then hash
-        comparison only if mtime changed. This avoids reading and hashing
-        the entire source on every get_template() call when auto_reload=True.
+        A template is stale when any of these changed since it was compiled:
+
+        1. its source (file stamp and size first, then a source hash),
+        2. which file the loader resolves the name to (a higher-priority search
+           path gained or lost a file with the same name), or
+        3. when validate_calls is on, a template it imports components from
+           (its call-site warnings were computed against the old signatures).
 
         Args:
             name: Template identifier
+            cached_template: Cache entry revalidated under the environment lock.
+            file_info: Filename, file stamp and size from its filesystem probe.
+            probes: File observations local to this inheritance walk.
 
         Returns:
-            True if template source changed, False if unchanged
+            True if the cached template must be recompiled, False if unchanged
         """
         if name not in self._template_hashes:
             return True
@@ -1133,34 +1754,131 @@ class Environment:
             if self.loader is None:
                 return True
 
-            # Fast path: if file mtime hasn't changed, source hasn't changed
-            cached_mtime = self._template_mtimes.get(name)
-            if cached_mtime is not None:
-                # Resolve filename from cached template
+            if cached_template is None:
                 cached_template = self._cache.get(name)
-                if cached_template is not None and cached_template._filename is not None:
-                    try:
-                        current_mtime = Path(cached_template._filename).stat().st_mtime_ns
-                        if current_mtime == cached_mtime:
-                            return False  # mtime unchanged → not stale
-                    except OSError as exc:
-                        # A stat failure does not prove staleness. Preserve
-                        # correctness by falling through to the source hash.
-                        logger.debug(
-                            "Template mtime unavailable for %s; falling back to source hash: %s",
-                            cached_template._filename,
-                            exc,
-                        )
+            cached_filename = cached_template.filename if cached_template is not None else None
+            loader = self.loader
+            resolver = getattr(loader, "resolve_filename", None)
+            if type(loader) is ChoiceLoader:
+                saved = probes.get(name) if probes is not None else None
+                if saved and saved[0] is loader and saved[1] is cached_template:
+                    file_info = saved[2]
+                    resolved_filename = file_info[0]
+                else:
+                    resolved_filename, file_info = loader._resolve_for_reload(name)
+            elif file_info is not None:
+                resolved_filename = file_info[0]
+            else:
+                resolved_filename = resolver(name) if resolver is not None else None
 
-            # Slow path: read source and compare hash
-            source, _ = self.loader.get_source(name)
-            from kida.bytecode_cache import hash_source
+            # None from a resolver can mean a higher-priority in-memory
+            # source won. The old file's mtime says nothing about that source.
+            resolution_changed = resolver is not None and resolved_filename != cached_filename
 
-            current_hash = hash_source(source)
-            cached_hash = self._template_hashes[name]
-            return current_hash != cached_hash
+            source_unchanged = False
+            cached_mtime = self._template_mtimes.get(name)
+            if file_info is not None:
+                _, mtime, size = file_info
+                source_unchanged = (
+                    not resolution_changed
+                    and cached_mtime == mtime
+                    and self._template_sizes.get(name) == size
+                )
+            elif (
+                cached_mtime is not None and not resolution_changed and cached_filename is not None
+            ):
+                try:
+                    st = Path(cached_filename).stat()
+                    cached_size = self._template_sizes.get(name)
+                    if file_stamp(st) == cached_mtime and (
+                        cached_size is None or st.st_size == cached_size
+                    ):
+                        source_unchanged = True
+                except OSError as exc:
+                    # A stat failure does not prove staleness. Preserve
+                    # correctness by falling through to the source hash.
+                    logger.debug(
+                        "Template mtime unavailable for %s; falling back to source hash: %s",
+                        cached_filename,
+                        exc,
+                    )
+
+            if not source_unchanged:
+                # Slow path: read source and compare hash and resolved file
+                source, filename = self.loader.get_source(name)
+                from kida.bytecode_cache import hash_source
+
+                if filename != cached_filename and (
+                    resolver is not None or (filename is not None and cached_filename is not None)
+                ):
+                    return True
+                if hash_source(source) != self._template_hashes[name]:
+                    return True
+
+                if (
+                    file_info is not None
+                    and filename is not None
+                    and filename == cached_filename
+                    and not resolution_changed
+                ):
+                    # An identical save only needs one hash check. Require the
+                    # same file on both sides of the read before recording it.
+                    st = Path(filename).stat()
+                    if (filename, file_stamp(st), st.st_size) != file_info:
+                        return True
+                    self._template_mtimes[name] = file_info[1]
+                    self._template_sizes[name] = file_info[2]
+
+            if probes is not None:
+                if file_info is not None and cached_template is not None:
+                    probes[name] = (loader, cached_template, file_info)
+                return self._dependencies_changed(name, probes)
+            return self._dependencies_changed(name)
         except TemplateNotFoundError, OSError, UnicodeDecodeError:
             return True
+
+    def _record_template_deps(self, name: str, template: Template) -> None:
+        """Remember which templates this one imports components from (validate_calls only).
+
+        Call-site warnings are computed against the imported templates'
+        signatures at compile time, so the cached template is only valid while
+        those imports are still the same objects.
+        """
+        self._template_deps.pop(name, None)
+        ast = template.optimized_ast
+        if ast is None:
+            return
+        deps: dict[str, Any] = {}
+        for dep_name in _static_template_dependencies(
+            ast, name, extends_only=not self.validate_calls
+        ):
+            dep = self._cache.get(dep_name)
+            if dep is not None:
+                deps[dep_name] = dep
+        if deps:
+            self._template_deps[name] = deps
+
+    def _dependencies_changed(self, name: str, probes: _FileProbes | None = None) -> bool:
+        deps = self._template_deps.get(name)
+        if not deps:
+            return False
+        if name in self._stale_check_stack:  # circular imports: do not recurse forever
+            return False
+        self._stale_check_stack.add(name)
+        try:
+            for dep_name, recorded in deps.items():
+                try:
+                    if probes is None:
+                        current = self.get_template(dep_name)
+                    else:
+                        current = self._get_template(dep_name, probes=probes)
+                except TemplateError:
+                    return True
+                if current is not recorded:
+                    return True
+            return False
+        finally:
+            self._stale_check_stack.discard(name)
 
     def clear_template_cache(self, names: list[str] | None = None) -> None:
         """Clear template cache (optional, for external invalidation).
@@ -1181,6 +1899,8 @@ class Environment:
                 self._cache.clear()
                 self._template_hashes.clear()
                 self._template_mtimes.clear()
+                self._template_sizes.clear()
+                self._template_deps.clear()
                 self._analysis_cache.clear()
                 self._structure_manifest_cache.clear()
             else:
@@ -1189,31 +1909,61 @@ class Environment:
                     self._cache.delete(name)
                     self._template_hashes.pop(name, None)
                     self._template_mtimes.pop(name, None)
+                    self._template_sizes.pop(name, None)
+                    self._template_deps.pop(name, None)
                     self._analysis_cache.pop(name, None)  # Invalidate analysis cache
                     self._structure_manifest_cache.pop(name, None)
 
     def get_template_structure(self, name: str) -> TemplateStructureManifest | None:
-        """Return lightweight manifest with extends/blocks/dependencies."""
-        from kida.analysis.metadata import TemplateStructureManifest
+        """Return lightweight manifest with extends, blocks, and dependencies.
 
-        try:
-            name = normalize_template_name(name)
-        except TemplateNotFoundError:
-            return None
-
+        Unlike ``template_metadata()``, this follows ``{% extends %}`` and
+        includes parent blocks. The parent is loaded for that report.
+        """
         with self._cache_lock:
+            # Only validated, normalized keys enter the cache.
             cached = self._structure_manifest_cache.get(name)
-            if cached is not None:
-                return cached
+            if cached is None:
+                try:
+                    name = normalize_template_name(name)
+                except TemplateNotFoundError:
+                    return None
+                cached = self._structure_manifest_cache.get(name)
+            if cached and cached.hashes != cached.manifest.block_hashes:
+                cached = None
+            if cached and cached.direct_lookup and not self.auto_reload and self.loader is not None:
+                # Only a complete, alias-free chain can skip resolution.
+                # Parents can be evicted or invalidated independently.
+                for revision in cached.revisions:
+                    current = revision()
+                    if (
+                        current is None
+                        or (key := current.name) is None
+                        or self._cache.get(key) is not current
+                    ):
+                        break
+                else:
+                    return cached.manifest
 
             try:
-                template = self.get_template(name)
-                meta = template.template_metadata()
-                if meta is None:
+                lookup = self._chain_lookup()
+                template = lookup(name)
+                local = template.template_metadata()
+                if local is None:
                     return None
+                chain = metadata_chain(template, local, lookup)
             except TemplateNotFoundError, TemplateSyntaxError:
                 return None
 
+            # Reload and alias resolution still go through the loader. Reuse
+            # the aggregate only after checking the entire resolved chain.
+            revisions = tuple(weakref.ref(t) for t, _ in chain)
+            if cached and cached.revisions == revisions:
+                return cached.manifest
+
+            from kida.analysis.metadata import TemplateStructureManifest
+
+            meta = overlay_metadata(chain)
             manifest = TemplateStructureManifest(
                 name=meta.name,
                 extends=meta.extends,
@@ -1224,7 +1974,17 @@ class Environment:
                 },
                 dependencies=meta.all_dependencies(),
             )
-            self._structure_manifest_cache[name] = manifest
+            if cached and cached.manifest == manifest:
+                manifest = cached.manifest
+            direct_lookup = (
+                not chain[-1][1].extends
+                and not name.startswith("@")
+                and not any(m.extends and m.extends.startswith("@") for _, m in chain)
+                and type(self).get_template is Environment.get_template
+            )
+            self._structure_manifest_cache[name] = _StructureEntry(
+                manifest, revisions, MappingProxyType(manifest.block_hashes.copy()), direct_lookup
+            )
             return manifest
 
     def render(self, template_name: str, *args: Any, **kwargs: Any) -> str:
@@ -1361,7 +2121,7 @@ class Environment:
             >>> env.clear_cache()  # Clear memory caches only
             >>> env.clear_cache(include_bytecode=True)  # Clear everything
         """
-        self._cache.clear()
+        self.clear_template_cache()
         self._fragment_cache.clear()
         if include_bytecode and self._bytecode_cache is not None:
             self._bytecode_cache.clear()

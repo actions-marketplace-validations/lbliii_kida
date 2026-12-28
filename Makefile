@@ -4,7 +4,7 @@
 PYTHON_VERSION ?= 3.14t
 VENV_DIR ?= .venv
 
-.PHONY: all help setup install test test-cov test-thread test-async test-safety test-rc-safety lint lint-fix format format-check ty package-smoke verify-stability verify-rc clean shell docs docs-serve build publish release gh-release action-tag
+.PHONY: all help setup install verify-personas test test-cov test-thread test-async test-safety test-rc-safety lint lint-fix format format-check ty check-runtime-imports check-internal-imports check-template-privacy preflight source-map graphify-baseline package-smoke verify-stability verify-rc clean shell docs docs-serve build publish release gh-release action-tag
 
 all: help
 
@@ -16,6 +16,7 @@ help:
 	@echo "Available commands:"
 	@echo "  make setup      - Create virtual environment with Python $(PYTHON_VERSION)"
 	@echo "  make install    - Install dependencies in development mode"
+	@echo "  make verify-personas - Run persona verification checks (CHIRP=..., FURATENA=... adds downstream suites)"
 	@echo "  make test       - Run the test suite"
 	@echo "  make test-cov   - Run tests with coverage report"
 	@echo "  make test-thread - Run thread safety stress tests"
@@ -26,11 +27,17 @@ help:
 	@echo "  make format     - Run ruff formatter"
 	@echo "  make format-check - Check ruff formatting"
 	@echo "  make ty         - Run ty type checker (fast, Rust-based)"
+	@echo "  make check-runtime-imports - Reject third-party imports under src/kida"
+	@echo "  make check-internal-imports - Reject new cross-package private imports"
+	@echo "  make check-template-privacy - Reject new private Template attribute access"
+	@echo "  make preflight  - Cheap checks before the full suite (lint, types, import gates)"
+	@echo "  make source-map - Build the optional Graphify index of committed source"
+	@echo "  make graphify-baseline - Write docs/audit/graphify-baseline.md (report, not a gate)"
 	@echo "  make package-smoke - Build artifacts and smoke-test installed wheel"
 	@echo "  make verify-stability - Run the full local stability gate"
 	@echo "  make verify-rc  - Alias for verify-stability"
-	@echo "  make docs       - Build documentation site (requires bengal)"
-	@echo "  make docs-serve - Start dev server for docs (requires bengal)"
+	@echo "  make docs       - Build documentation site (see docs/architecture-guide.md)"
+	@echo "  make docs-serve - Start dev server for docs (see docs/architecture-guide.md)"
 	@echo "  make build      - Build distribution packages"
 	@echo "  make publish    - Publish to PyPI (uses .env for token)"
 	@echo "  make release    - Build and publish in one step"
@@ -50,6 +57,12 @@ install:
 		exit 1; \
 	fi
 	@bash -c 'source "$(VENV_DIR)/bin/activate" && uv sync --active --group dev --frozen'
+
+verify-personas:
+	PYTHON_GIL=0 uv run python scripts/verify/persona_checks.py author
+	PYTHON_GIL=0 uv run python scripts/verify/persona_checks.py integrator
+	PYTHON_GIL=0 uv run python scripts/verify/persona_checks.py security
+	PYTHON_GIL=0 uv run python scripts/verify/persona_checks.py downstream $(if $(CHIRP),--chirp $(CHIRP),) $(if $(FURATENA),--furatena $(FURATENA),)
 
 test:
 	uv run python -m pytest -q --tb=short
@@ -101,24 +114,46 @@ ty:
 	@echo "Running ty type checker (Astral, Rust-based)..."
 	uv run ty check src/kida/ action_support/
 
+check-runtime-imports:
+	@echo "Checking production imports for undeclared runtime dependencies..."
+	uv run python scripts/check_runtime_imports.py
+
+check-internal-imports:
+	@echo "Checking for new cross-package private imports..."
+	uv run python scripts/check_internal_imports.py
+
+check-template-privacy:
+	@echo "Checking for new private Template attribute access..."
+	uv run python scripts/check_template_privacy.py
+
+preflight: lint format-check check-runtime-imports check-internal-imports check-template-privacy ty
+	@echo "✓ Preflight passed (full suite not run)"
+
+source-map:
+	@echo "Building the optional Graphify source map for HEAD..."
+	uv run python scripts/source_map.py build
+
+graphify-baseline:
+	uv run python scripts/graphify_baseline.py --package src/kida --graphify --out docs/audit/graphify-baseline.md
+
 package-smoke:
 	@echo "Building and smoke-testing package artifacts..."
 	uv run python scripts/package_smoke.py
 
-verify-stability: lint format-check ty test-cov test-safety package-smoke
+verify-stability: lint format-check ty check-runtime-imports check-internal-imports check-template-privacy test-cov test-safety package-smoke
 	@echo "✓ Stability verification gate passed"
 
 verify-rc: verify-stability
 
+DOCS_FURA = PYTHON_GIL=0 uv run --no-project --isolated --python 3.14t --with-requirements site/publisher.txt fura --app-root site
+
 docs:
-	@echo "Building documentation site..."
-	uv sync --group docs
-	cd site && uv run bengal build
+	$(DOCS_FURA) check --content-only --warnings-as-errors
+	$(DOCS_FURA) build --full --base-path /kida --base-url https://lbliii.github.io/kida
 
 docs-serve:
 	@echo "Starting documentation dev server..."
-	uv sync --group docs
-	cd site && uv run bengal serve
+	$(DOCS_FURA) serve
 
 # =============================================================================
 # Build & Release

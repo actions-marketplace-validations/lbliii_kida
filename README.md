@@ -1,4 +1,4 @@
-# )彡 Kida
+# [![Kida — Python template engine](https://raw.githubusercontent.com/lbliii/kida/main/site/brand/assets/readme.webp)](https://lbliii.github.io/kida/)
 
 [![PyPI version](https://img.shields.io/pypi/v/kida-templates.svg)](https://pypi.org/project/kida-templates/)
 [![Build Status](https://github.com/lbliii/kida/actions/workflows/tests.yml/badge.svg)](https://github.com/lbliii/kida/actions/workflows/tests.yml)
@@ -6,194 +6,117 @@
 [![Python 3.14t no-GIL tested](https://img.shields.io/badge/Python%203.14t-no--GIL%20tested-2ea44f.svg)](https://lbliii.github.io/kida/docs/about/thread-safety/#tested-support-status)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-![Kida, a cross-eyed snow-lynx Bengal cat, actively assembling jungle components that become web, terminal, Markdown, and CI output](site/assets/images/kida-jungle-components-hero.webp)
-
-**Server-side components for Python—typed, composable, and checked before render.**
-
-Kida gives Python applications a real component model: typed props, named and
-scoped slots, static call-site validation, and error boundaries. The same pure-
-Python engine renders HTML, Markdown, terminal output, and CI reports—with no
-npm, no build step, and no runtime dependencies.
-
-[Read the docs](https://lbliii.github.io/kida/) ·
-[Build a component](https://lbliii.github.io/kida/docs/usage/components/) ·
-[Compare with Jinja2 macros](https://lbliii.github.io/kida/docs/tutorials/component-comparison/)
-
-## Why Kida
-
-Templates become application architecture long before most template engines
-notice. Arguments stay implicit, composition collapses into one caller block,
-and broken component calls surface only when a request renders the wrong path.
-
-Kida makes those contracts explicit:
-
-- **Typed props** document and validate a component's inputs.
-- **Named and scoped slots** compose structure without prop drilling.
-- **Static validation** catches bad names, missing props, and literal type
-  mismatches before render.
-- **Structured metadata** lets frameworks discover components without parsing
-  private AST internals.
-- **One rendering model** serves web pages, fragments, docs, terminals, and CI.
-
-## Quick Start
-
-Kida requires Python 3.14 or later.
-
-```bash
-pip install kida-templates
-```
-
-Define a component and call it in the same template:
-
-```kida
-{% def card(title: str, variant: str = "default") %}
-<article class="card card--{{ variant }}">
-  <header>
-    <h2>{{ title }}</h2>
-    {% slot actions %}
-  </header>
-  <div class="card__body">{% slot %}</div>
-</article>
-{% enddef %}
-
-{% call card("Settings", variant="elevated") %}
-  {% slot actions %}<button>Save</button>{% end %}
-  <p>Configure your preferences.</p>
-{% endcall %}
-```
-
-Render it from ordinary Python:
+Kida turns Python data into HTML. Write the tags in a template and pass
+the text to `render()`. Kida escapes the text by default.
 
 ```python
-from kida import Environment, FileSystemLoader
+from kida import Environment
 
-env = Environment(loader=FileSystemLoader("templates/"))
-html = env.get_template("page.html").render()
+env = Environment()
+source = "<li>{{ name }}</li>"
+row = env.from_string(source)
+dish = "Fish & Chips"
+print(row.render(name=dish))
 ```
 
-Kida's canonical block ending is `{% end %}`. Matching explicit closers such as
-`{% endif %}`, `{% endfor %}`, and `{% endblock %}` are also accepted, so an
-otherwise compatible Jinja template does not need closer-only edits.
-
-## Catch Broken Calls Before Render
-
-Suppose a call misspells `label` and passes a string where `count` expects an
-integer:
-
-```kida
-{% def badge(count: int, label: str) %}
-<span class="badge">{{ count }} {{ label }}</span>
-{% enddef %}
-
-{{ badge(count="five", lable="Messages") }}
+```html
+<li>Fish &amp; Chips</li>
 ```
 
-Run the checker:
+A browser shows **Fish & Chips**. Try `dish = "<b>Soup</b>"`. The tags
+appear as text. To make every dish bold, put `<b>` and `</b>` around
+`{{ name }}` in the template.
 
-```bash
-kida check templates/ --strict --validate-calls
+Install `kida-templates` on Python 3.14 or later. Import it as `kida`.
+The package is pure Python with no runtime dependencies.
+
+```sh
+python -m pip install kida-templates
 ```
 
-```text
-templates/dashboard.html:5: K-CMP-001: Call to 'badge' — unknown params: lable; missing required: label
-templates/dashboard.html:5: K-CMP-002: type: badge() param 'count' expects int, got str ('five')
+[Run the example and fix a typo](https://lbliii.github.io/kida/docs/get-started/) · [Load a template file](https://lbliii.github.io/kida/docs/get-started/quickstart/) · [API and syntax](https://lbliii.github.io/kida/docs/)
+
+## Render a page and a fragment
+
+Define the list item once with `{% def %}`. Give the list a block name so
+you can update it separately when a dish sells out.
+
+```python
+from kida import Environment
+
+page = Environment(validate_calls=True).from_string("""
+{% def dish(label: str) %}<li>{{ label }}</li>{% end %}
+<h1>Lunch</h1>
+{% block menu %}
+<ul>{% for item in items %}{{ dish(label=item) }}{% end %}</ul>
+{% end %}
+""")
+
+print(page.render(items=["Fish & Chips", "Soup"]).strip())
+print(page.render_block("menu", items=["Soup"]).strip())
 ```
 
-The mistake stays in the editor or CI—not in a user's request.
+The first call returns the heading and both dishes. The second returns
+`<ul><li>Soup</li></ul>`. Change `dish` and both responses pick up the edit.
 
-## A Component Model, Not a Macro Convention
+[Chirp’s live search](https://github.com/lbliii/chirp#build-a-live-search)
+uses [Kida](https://github.com/lbliii/chirp/blob/main/src/chirp/templating/kida_adapter.py)
+the same way. While you type, only the results change. The search box keeps focus.
 
-| Capability | Kida |
-|---|---|
-| Typed props | `{% def card(title: str, count: int = 0) %}` |
-| Named slots | `{% slot actions %}` and `{% slot %}` |
-| Scoped slots | `{% slot row let:item=item %}` |
-| Conditional content | `has_slot("footer")` |
-| Context propagation | `{% provide theme = "dark" %}` and `consume("theme")` |
-| Error boundaries | `{% try %}...{% fallback error %}...{% endtry %}` |
-| Co-located assets | `{% push "styles" %}` and `{% stack "styles" %}` |
-| Partial rendering | `render_block()` and parameterized regions |
-| Streaming | `render_stream()` and `render_stream_async()` |
-| Discovery | `kida components templates/` or the introspection API |
+## Catch a broken call in CI
 
-Use Kida in Flask, Django, FastAPI, Starlette, Chirp, Bengal, scripts, and CI.
-Render full pages or HTMX fragments; reuse the same semantics for Markdown
-reports and ANSI-aware terminal interfaces.
+Save the template between the triple quotes as `templates/menu.html`.
+Change `dish(label=item)` to `dish(lable=item)` and run the checker.
 
-The [app-owned component authoring contract](site/content/docs/usage/components.md#app-owned-authoring-contract)
-defines extraction heuristics, composition seams, and framework/application
-ownership boundaries.
-
-## One System, Many Surfaces
-
-| Surface | What Kida provides |
-|---|---|
-| Web applications | Components, layouts, streaming, and block rendering |
-| Static sites | Reusable content components and scoped state |
-| Terminal tools | ANSI-aware tables, badges, panels, and dashboards |
-| CI reports | GitHub step summaries and PR comments from test and analysis data |
-| Frameworks | Component metadata, dependency analysis, and multi-root inspection |
-
-The GitHub Action includes templates for pytest, coverage, ruff, ty, Jest, Go
-test, SARIF, release notes, and agent reports. See the
-[CI reporting guide](https://lbliii.github.io/kida/docs/usage/github-action/).
-
-## Pure Python, Including Free-Threading
-
-Kida has zero runtime dependencies. Templates compile to immutable Python code,
-render state lives in `ContextVar`, and environment mutation uses copy-on-write
-patterns. The documented sharing contract is tested under `PYTHON_GIL=0` on
-free-threaded Python 3.14t.
-
-That claim is intentionally bounded: it covers Kida's
-[public thread-safety contract](https://lbliii.github.io/kida/docs/about/thread-safety/#whats-safe),
-not unsynchronized application state or custom callables.
-
-## Explore
-
-- [Get started](https://lbliii.github.io/kida/docs/get-started/)
-- [Build components](https://lbliii.github.io/kida/docs/usage/components/)
-- [Integrate a framework](https://lbliii.github.io/kida/docs/tutorials/)
-- [Browse the syntax reference](https://lbliii.github.io/kida/docs/syntax/)
-- [Use the CLI](https://lbliii.github.io/kida/docs/reference/cli/)
-- [Read the security model](https://lbliii.github.io/kida/docs/advanced/security/)
-
-```bash
-kida render template.txt --data context.json
-kida check templates/ --validate-calls --a11y --typed
-kida components templates/ --json
-kida fmt templates/
-kida extract templates/ -o messages.pot
+```sh
+kida check templates/ --validate-calls
 ```
 
-## Status
+`K-CMP-001` reports the unknown `lable` argument and the missing `label`.
+Fix the spelling and try `dish(label=42)`. The checker can see that the
+literal is an integer where the component expects a string (`K-CMP-002`).
+For values like `item` that come from your app, render a test with real data.
+Call validation is opt-in. [Try the checker](https://lbliii.github.io/kida/#call)
+or [compare Jinja macros](https://lbliii.github.io/kida/docs/tutorials/component-comparison/).
 
-Kida is pre-1.0 and used standalone, through mainstream Python frameworks, and
-across a broader pure-Python rendering stack. The API can still move, but the
-core commitments are stable: typed composition, static validation, render-
-surface parity, zero runtime dependencies, and free-threaded safety.
+## Moving from Jinja
 
-For migrations, start with the
-[0.12.0 release notes](https://lbliii.github.io/kida/releases/0.12.0/) and follow
-the linked upgrade guides.
+A Jinja macro is a good way to reuse markup. Consider Kida when a component
+needs several distinct areas of caller-supplied HTML or when you want to
+check calls across a directory of templates.
 
-## Python Components Ecosystem
+| When you need to… | Use |
+| --- | --- |
+| Find callers that still use a renamed argument | A typed `{% def %}` and `kida check templates/ --validate-calls` |
+| Let each caller supply a card’s actions and footer independently | [Named slots inside a call](https://lbliii.github.io/kida/docs/usage/components/) |
+| Refresh a table after a form submission | `render_block()` on the original template |
+| Send a long response in chunks | `render_stream()` or `render_stream_async()` |
 
-Kida is the component layer in a personal, pure-Python stack built for Python
-3.14t. Each project stands on its own; together they cover the path from content
-and components to applications, servers, sites, terminals, and developer tools.
+Start with one macro and compare its output. An otherwise compatible Jinja
+template does not need closer-only edits. Keep `{% endif %}`, `{% endfor %}`
+and `{% endblock %}`, or use `{% end %}`. Port macros to `{% def %}` and check
+scoping. Kida’s `{% set %}` is block-scoped and `{% let %}` is template-wide.
 
-| | Project | Role |
-|--:|---|---|
-| **⌁⌁** | [Chirp](https://github.com/lbliii/chirp) | Web framework |
-| **=^..^=** | [Pounce](https://github.com/lbliii/pounce) | ASGI server |
-| **)彡** | **Kida** | Server-side component system ← You are here |
-| **∿∿** | [Purr](https://github.com/lbliii/purr) | Content runtime |
-| **ᓚᘏᗢ** | [Bengal](https://github.com/lbliii/bengal) | Static-site integration |
-| **ฅᨐฅ** | [Patitas](https://github.com/lbliii/patitas) | Markdown parser |
-| **⌾⌾⌾** | [Rosettes](https://github.com/lbliii/rosettes) | Syntax highlighter |
-| **ᓃ‿ᓃ** | [Milo](https://github.com/lbliii/milo-cli) | Terminal UI framework |
+[Migration guide](site/content/docs/get-started/coming-from-jinja2.md) · [Component authoring guide](site/content/docs/usage/components.md#app-owned-authoring-contract)
 
-## License
+[Port one Jinja2 macro](https://lbliii.github.io/kida/docs/tutorials/migrate-from-jinja2/#port-one-macro) and compare the rendered HTML.
+If [a loop counter resets](https://lbliii.github.io/kida/docs/syntax/control-flow/#why-a-jinja2-loop-counter-resets) or [an include raises `TemplateNotFound`](https://lbliii.github.io/kida/docs/tutorials/refactor-safe-templates/#why-jinja2-cannot-find-a-template-in-the-same-folder),
+check scope and file lookup first. [Trace a browser or server problem](https://lbliii.github.io/lbliii/python-web-troubleshooting/).
 
-MIT License — see [LICENSE](LICENSE).
+[Inspect Jinja template variables](https://lbliii.github.io/lbliii/jinja-template-variables/) · [Download the Python example](https://lbliii.github.io/lbliii/assets/labs/kida.zip) · [Jinja2 vs Kida template rendering](https://lbliii.github.io/lbliii/jinja-kida-rendering/)
+
+## Where Kida runs
+
+- **Web apps.** Use [Chirp](https://github.com/lbliii/chirp) or add Kida to [Flask, Django or Starlette](https://lbliii.github.io/kida/docs/tutorials/).
+- **Pages and docs.** [Plume](https://github.com/lbliii/plume) uses Kida for its layout section. [Furatena](https://github.com/lbliii/furatena) uses Kida templates to turn guides into documentation pages.
+- **Terminals and CI.** [Milo](https://github.com/lbliii/milo-cli) renders terminal views with Kida. The [GitHub Action](https://lbliii.github.io/kida/docs/usage/github-action/) turns test and coverage data into job summaries.
+
+## Project notes
+
+Kida is in beta. Start with the [0.16.1 release notes](https://lbliii.github.io/kida/releases/0.16.1/)
+when upgrading. The [thread-safety guide](https://lbliii.github.io/kida/docs/about/thread-safety/#whats-safe)
+explains what you can share between renders on free-threaded Python.
+Read the [security model](https://lbliii.github.io/kida/docs/advanced/security/)
+before accepting templates from others. The sandbox alone cannot isolate untrusted code.
+
+[Kida Verify agent plugin](plugins/kida-verify/) · [CLI reference](https://lbliii.github.io/kida/docs/reference/cli/) · [Architecture](docs/architecture-guide.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

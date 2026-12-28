@@ -1,6 +1,6 @@
 ---
-title: API Reference
-description: Core classes and methods
+title: "Kida Python API for environments, loaders and templates"
+description: "Look up the methods for loading a template, rendering a page or returning a single named block."
 draft: false
 weight: 10
 lang: en
@@ -14,14 +14,27 @@ keywords:
 - template
 - loaders
 icon: code
+nav_title: "API Reference"
 ---
 
-# API Reference
+# Kida Python API for environments, loaders and templates
+
+[Environment](#environment) creates a template from a string or looks up
+a file with a [loader](#loaders). On the resulting [Template](#template),
+call `render()` for the page or [`render_block()`](#block-rendering-fragments-frameworks)
+for one named section.
+
+```python
+from kida import Environment
+
+page = Environment().from_string("<h1>{{ title }}</h1>")
+print(page.render(title="Food & Drink"))
+# <h1>Food &amp; Drink</h1>
+```
 
 ## Contract Status
 
-The framework-author surface below is treated as the documented integration
-contract:
+Framework authors can rely on these public interfaces.
 
 - imports exported from `kida.__all__`
 - names exported from the public `kida.diagnostics` module
@@ -36,6 +49,7 @@ contract:
   manifest helpers exported from `kida`
 - loader constructor behavior documented on this page
 - sandbox, render context, capture, and manifest objects exported from `kida`
+- `Token` and `TokenType` from `kida.tokens` (also exported from `kida`)
 
 Snapshot tests guard those contracts. Any change to the stable surface should be
 deliberate and land with docs and changelog updates when behavior changes.
@@ -255,6 +269,41 @@ template = env.get_template("page.html")
 
 **Raises**: `TemplateNotFoundError`, `TemplateSyntaxError`
 
+#### precompile(names=None, *, cache)
+
+Compile every reachable template into `cache` and return a `PrecompileReport`.
+
+`names` selects the starting templates. When it is omitted, the loader's full list is the start. Static `include`, `extends`, `import`, and `embed` targets are compiled too. `./page.html` and `page.html` are one template. A syntax or missing-template error is a row on the report. The other templates are still written.
+
+`cache` is a writable `BytecodeCache` or a directory path. The directory receives bytecode files and a sorted `kida.precompile/1` manifest with no timestamps.
+
+```python
+from pathlib import Path
+
+from kida import Environment, FileSystemLoader
+from kida.bytecode_cache import BytecodeCache
+
+env = Environment(
+    loader=FileSystemLoader("templates"),
+    auto_reload=False,
+    bytecode_cache=False,
+)
+report = env.precompile(cache=Path("build/kida-cache"))
+
+runtime = Environment(
+    loader=FileSystemLoader("templates"),
+    auto_reload=False,
+    bytecode_cache=BytecodeCache(Path("build/kida-cache"), readonly=True),
+)
+html = runtime.get_template("index.html").render()
+```
+
+Load the same directory with `readonly=True` and `auto_reload=False`. The first render uses the manifest's template name and ABI tag and does not hash the source. A missing entry or an ABI mismatch raises `kida.bytecode_cache.PrecompiledCacheError`. `on_mismatch="recompile"` compiles that template in memory and still does not write. A writable cache ignores `on_mismatch` and keeps hashing source.
+
+The ABI tag includes a `t` on free-threaded Python (`py314t_...`) and no `t` on a regular build (`py314_...`). A cache built on one does not load on the other.
+
+**Raises**: `TemplateRuntimeError` when no loader is configured, `ValueError` when `cache` is readonly, `TypeError` when `cache` is not a cache or a path.
+
 #### from_string(source, name=None)
 
 Compile a template from string (not cached in the template cache).
@@ -298,6 +347,8 @@ Register a custom test.
 ```python
 env.add_test("even", lambda x: x % 2 == 0)
 ```
+
+`add_filter`, `add_test`, `update_filters`, `update_tests`, `env.filters[name] = func`, `env.tests[name] = func`, and the `@env.filter` / `@env.test` decorators reject a non-callable or a callable that cannot take the piped value as its first positional argument. The error is `TypeError` and registration does not publish that callable. `Environment(loader=...)` and `env.loader = ...` likewise require `get_source(name)` and `list_templates()`. These checks run only at registration.
 
 #### add_global(name, value)
 
@@ -494,9 +545,11 @@ for w in template.warnings:
 
 ### Template Introspection (frameworks, build systems)
 
-#### template_metadata()
+#### template_metadata(follow_extends=False)
 
 Return full template analysis (blocks, extends, dependencies). Returns `None` if AST was not preserved.
+
+By default this looks only at the template in hand. `{% extends %}` records the parent name and does not load that file. Pass `follow_extends=True` to load the parent chain and include its blocks.
 
 ```python
 meta = template.template_metadata()
@@ -518,7 +571,7 @@ if nav and nav.cache_scope == "site":
 
 #### depends_on()
 
-Return all context paths this template may access.
+Return context paths this template reads from the outside. Names the template assigns itself are omitted; a name read before it is assigned is still included.
 
 ```python
 deps = template.depends_on()
@@ -559,8 +612,18 @@ template.is_cacheable()       # True only if all blocks cacheable
 |----------|------|-------------|
 | `name` | `str \| None` | Template name |
 | `filename` | `str \| None` | Source filename |
+| `source` | `str \| None` | Retained template source, or None when it was not stored |
+| `optimized_ast` | tree or None | Compiler tree kept for inspection when `preserve_ast` is true. Rendering does not read it |
+| `environment` | `Environment \| None` | Compiling environment, or None if that environment was collected |
 | `is_async` | `bool` | `True` if template uses `{% async for %}` or `{{ await }}` |
 | `warnings` | `list[TemplateWarning]` | Compile-time warnings (precedence, coercion, migration) |
+
+`source` is the text retained for diagnostics. `optimized_ast` is the
+compiler's preserved tree. Use it when a check needs facts
+`template_metadata()` does not summarize, such as call sites and block
+ancestry. It is an inspection hook, not a second metadata schema.
+`environment` does not raise when the compiling environment has been
+collected. Reading these properties does not change rendering.
 
 > **Note**: Calling `render()` or `render_stream()` on a template where `is_async` is `True` raises `TemplateRuntimeError`. Use `render_stream_async()` instead.
 
@@ -735,7 +798,7 @@ Check if a block exists in a loaded Template instance.
 
 ### get_structure(env, template_name) → TemplateStructureManifest | None
 
-Get lightweight structure manifest (block names, extends, dependencies). Cached by Environment.
+Get lightweight structure manifest (block names, including inherited blocks, extends, dependencies). This loads the parent chain. Cached by Environment.
 
 ```python
 struct = get_structure(env, "page.html")
@@ -1080,6 +1143,21 @@ summary = metrics.summary()
 | `record_include(name)` | Record include |
 | `record_filter(name)` | Record filter usage |
 | `summary()` | Get metrics dict |
+
+## Lexer tokens
+
+`Token` and `TokenType` are the public lexer vocabulary. Import them from
+`kida.tokens` or from `kida`. `kida._types` re-exports the same objects so
+older imports keep working.
+
+```python
+from kida.tokens import Token, TokenType
+
+token = Token(TokenType.NAME, "user", lineno=1, col_offset=5)
+```
+
+`Token` is a frozen dataclass with `type`, `value`, `lineno`, and
+`col_offset`. `TokenType.display_name` is the text syntax errors show.
 
 ## See Also
 

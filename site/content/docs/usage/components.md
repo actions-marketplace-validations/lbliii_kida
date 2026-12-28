@@ -1,6 +1,6 @@
 ---
-title: Components
-description: Build reusable UI components with defs, slots, typed props, and context propagation
+title: "Build reusable Kida components with slots and typed inputs"
+description: "Define a component, supply its arguments and decide which content and context to pass into a slot."
 draft: false
 weight: 22
 lang: en
@@ -21,21 +21,34 @@ keywords:
 - consume
 icon: puzzle
 category: documentation
+nav_title: "Components"
 ---
 
-# Components
+# Build reusable Kida components with slots and typed inputs
 
-Kida's component model gives you the composition patterns of React or Svelte — typed props, named slots, context propagation, error boundaries — without a build step or JavaScript runtime. Everything compiles to Python AST and renders server-side.
+When two lists display a dish the same way, give the list item a name.
+Put the definition at the top level of your template.
 
-This guide covers the blessed patterns for writing, organizing, and consuming components.
+```kida
+{% def dish(label: str) %}<li>{{ label }}</li>{% end %}
+<h2>Lunch</h2>
+<ul>{{ dish(label="Fish & Chips") }}</ul>
+<h2>Dinner</h2>
+<ul>{{ dish(label="Soup") }}</ul>
+```
+
+Both lists use `dish`. Change the markup in one place to change both.
+[Run the menu example](/docs/get-started/quickstart/) with data from Python.
+
+Use [arguments](#typed-props) for values such as a name or a count.
+Use [slots](#slot-patterns) when callers supply markup, such as a card’s
+actions or footer. To share a component across templates,
+[import it](#component-source-and-imports).
 
 ## App-Owned Authoring Contract
 
-This section is the canonical, framework-neutral contract for deciding what
-becomes a Kida component in an application. A component is an interface, not a
-reward for making a template shorter. It should own at least one meaningful
-boundary: values, replaceable content, accessibility or behavior policy,
-provided context, reuse, or a stable product concept.
+What does every caller need to get right? Put that rule in the component.
+Leave the rest with the caller.
 
 ### Extract a component when the interface matters
 
@@ -53,9 +66,8 @@ Extraction is usually worthwhile when one or more of these statements is true:
 - the name represents a stable product concept even when it currently has one
   caller.
 
-For example, a destructive-action form earns a boundary because it owns product
-language, form behavior, and the relationship between its explanation and
-control:
+For example, an account deletion form keeps the warning and the button
+that refers to it together.
 
 ```kida
 {# contract-example: destructive-action #}
@@ -73,8 +85,8 @@ control:
 {% end %}
 ```
 
-The props carry values and policy; the named slot is the caller's explicit seam
-for product-specific consequences.
+Each caller supplies the account name, form action and disabled state.
+The `consequences` slot lets it explain what the user will lose.
 
 ### Keep one-off composition inline
 
@@ -169,7 +181,8 @@ kida components templates/ --json
 
 `kida check` validates known calls and props. Component metadata preserves
 definition names, parameters, slots, template paths, and source lines for human,
-agent, and adapter tooling.
+agent, and adapter tooling. `kida components --json` also includes paste-ready
+`import` and `call` strings for each `{% def %}`.
 
 ### CSS ownership
 

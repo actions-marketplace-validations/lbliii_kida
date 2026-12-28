@@ -1,6 +1,6 @@
 ---
-title: Performance
-description: Benchmarks and optimization tips
+title: "Measure Kida template rendering performance"
+description: "Use the benchmark examples and optimization guidance to identify what makes a render slow."
 draft: false
 weight: 20
 lang: en
@@ -13,13 +13,16 @@ keywords:
 - benchmarks
 - optimization
 icon: zap
+nav_title: "Performance"
 ---
 
 <!-- markdownlint-disable MD025 -->
 
-# Performance
+# Measure Kida template rendering performance
 
-Kida is designed for high-performance template rendering.
+Time the first render separately from repeated renders of the same template.
+The first can include compilation. For a repeatable comparison, keep the
+template, input data and cache settings the same across runs.
 
 ## Benchmarks
 

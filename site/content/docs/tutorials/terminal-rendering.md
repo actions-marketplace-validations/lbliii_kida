@@ -1,5 +1,5 @@
 ---
-title: Terminal Rendering
+title: Build a terminal display with colors and live updates
 description: Build rich terminal output with colors, components, and live updates
 draft: false
 weight: 25
@@ -18,7 +18,7 @@ keywords:
 icon: terminal
 ---
 
-# Terminal Rendering
+# Build a terminal display with colors and live updates
 
 Kida templates can render to the terminal with full ANSI color support, responsive layouts, and real-time animation. The same template language you use for HTML works for CLI tools — with a dedicated set of filters and components designed for terminal output.
 
@@ -95,7 +95,7 @@ print(tpl.render(title="Deploy Report", subtitle="v2.1.0 — production"))
 
 Kida also respects the `NO_COLOR` and `FORCE_COLOR` environment variables. When `NO_COLOR` is set, all color output is suppressed regardless of the `terminal_color` setting. When `FORCE_COLOR` is set, auto-detection is skipped and colors are always emitted. This follows the community convention at [no-color.org](https://no-color.org).
 
-:::note[Testing Tip]
+:::{note} Testing Tip
 Use `kida render template.txt --mode terminal --color none` to see exactly what your template renders without any ANSI codes. This is useful for verifying layout and content before adding color.
 :::
 
@@ -266,7 +266,7 @@ print(tpl.render(services=[
 ]))
 ```
 
-:::note[How it works]
+:::{note} How it works
 With `debug: False` in `static_context`, the entire `{% if debug %}` block is removed from the compiled template. Zero runtime cost for that branch — it does not exist in the compiled AST.
 :::
 

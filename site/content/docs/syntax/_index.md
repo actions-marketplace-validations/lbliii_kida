@@ -1,6 +1,6 @@
 ---
-title: Syntax
-description: Kida template language syntax for HTML templates, inheritance, filters, and control flow
+title: "Kida template syntax for HTML pages"
+description: "Look up expressions, filters, variables, control flow and the tags used to share a layout."
 draft: false
 weight: 20
 lang: en
@@ -19,12 +19,14 @@ category: syntax
 cascade:
   type: doc
 icon: code
+nav_title: "Syntax"
 ---
 
-# Syntax
+# Kida template syntax for HTML pages
 
-Kida's template syntax for expressions, control flow, inheritance, filters, and
-composition.
+Use `{{ name }}` to print a value and `{% for name in names %}` to
+start a loop. Close the loop with `{% end %}`.
+[See a list rendered from Python](/docs/get-started/quickstart/).
 
 ## Quick Reference
 

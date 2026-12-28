@@ -1,6 +1,6 @@
 ---
-title: Upgrade to 0.8
-description: Optional chaining now treats missing Mapping keys like dict.get()
+title: "Handle missing mapping keys in Kida 0.8"
+description: "Check how optional chaining treats an absent mapping key and compare the result with Python dict.get()."
 draft: false
 weight: 14
 lang: en
@@ -18,13 +18,14 @@ keywords:
 - Mapping
 - dict.get
 icon: arrow-up-circle
+nav_title: "Upgrade to 0.8"
 ---
 
-# Upgrade to 0.8
+# Handle missing mapping keys in Kida 0.8
 
 Guide for moving a codebase from Kida 0.7.x to 0.8.0.
 
-:::note[Why this tutorial exists]
+:::{note} Why this tutorial exists
 Kida 0.8.0 changes the semantics of `?.` and `?[...]` on Mapping receivers: missing keys now short-circuit to `None` instead of raising `UndefinedError` under `strict_undefined`. This aligns `?.` with the mental model every TS/Swift/JS user imports (and with Python's own `dict.get()` idiom), at the cost of one breaking semantic. Object-attribute strictness is preserved — `?.nickname` on an object without that attribute still raises.
 :::
 

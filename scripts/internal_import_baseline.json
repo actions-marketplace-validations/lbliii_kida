@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "findings": [
+    {
+      "path": "src/kida/_cli/check.py",
+      "symbol": "kida._diagnostic_renderers.render_check_json",
+      "count": 1
+    },
+    {
+      "path": "src/kida/_cli/check.py",
+      "symbol": "kida._diagnostic_renderers.render_check_sarif",
+      "count": 1
+    },
+    {
+      "path": "src/kida/_cli/check.py",
+      "symbol": "kida._diagnostic_renderers.render_check_text",
+      "count": 1
+    },
+    {
+      "path": "src/kida/_cli/components.py",
+      "symbol": "kida._diagnostic_renderers.diagnostic_to_dict",
+      "count": 1
+    },
+    {
+      "path": "src/kida/cli.py",
+      "symbol": "kida._cli.bootstrap.main",
+      "count": 1
+    },
+    {
+      "path": "src/kida/diagnostic_collection.py",
+      "symbol": "kida._diagnostic_adapters.convert_a11y_issue",
+      "count": 1
+    },
+    {
+      "path": "src/kida/diagnostic_collection.py",
+      "symbol": "kida._diagnostic_adapters.convert_call_validation",
+      "count": 1
+    },
+    {
+      "path": "src/kida/diagnostic_collection.py",
+      "symbol": "kida._diagnostic_adapters.convert_fragile_path_issue",
+      "count": 1
+    },
+    {
+      "path": "src/kida/diagnostic_collection.py",
+      "symbol": "kida._diagnostic_adapters.convert_template_error",
+      "count": 1
+    },
+    {
+      "path": "src/kida/diagnostic_collection.py",
+      "symbol": "kida._diagnostic_adapters.convert_template_warning",
+      "count": 1
+    },
+    {
+      "path": "src/kida/diagnostic_collection.py",
+      "symbol": "kida._diagnostic_adapters.convert_type_issue",
+      "count": 1
+    },
+    {
+      "path": "src/kida/diagnostic_collection.py",
+      "symbol": "kida._diagnostic_adapters.convert_type_mismatch",
+      "count": 1
+    }
+  ]
+}

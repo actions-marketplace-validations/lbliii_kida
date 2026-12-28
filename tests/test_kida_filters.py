@@ -346,8 +346,42 @@ class TestListFilters:
         """slice filter."""
         tmpl = env.from_string("{{ foo|slice(3)|list }}")
         result = tmpl.render(foo=list(range(10)))
-        # Slice divides into 3 roughly equal parts
-        assert "[[" in result
+        # Contiguous groups; earlier groups take the extra items
+        assert result == "[[0, 1, 2, 3], [4, 5, 6], [7, 8, 9]]"
+
+    def test_slice_is_contiguous_like_jinja(self, env):
+        """slice splits [1, 2, 3] into [1, 2] and [3], not [1, 3] and [2]."""
+        tmpl = env.from_string("{{ foo|slice(2)|list }}")
+        assert tmpl.render(foo=[1, 2, 3]) == "[[1, 2], [3]]"
+
+    def test_slice_fill_with_pads_short_groups(self, env):
+        """fill_with pads only the groups that did not get an extra item."""
+        tmpl = env.from_string("{{ foo|slice(3, 0)|list }}")
+        assert tmpl.render(foo=[1, 2, 3, 4]) == "[[1, 2], [3, 0], [4, 0]]"
+
+    def test_slice_more_groups_than_items(self, env):
+        tmpl = env.from_string("{{ foo|slice(4)|list }}")
+        assert tmpl.render(foo=[1, 2]) == "[[1], [2], [], []]"
+
+    def test_reverse_string_returns_string(self, env):
+        """reverse on a string returns the reversed string, not a list."""
+        tmpl = env.from_string("{{ s|reverse }}")
+        assert tmpl.render(s="abc") == "cba"
+
+    def test_selectattr_without_test_keeps_truthy_dict_items(self, env):
+        items = [{"on": True, "n": "a"}, {"on": False, "n": "b"}, {"n": "c"}]
+        tmpl = env.from_string("{{ items|selectattr('on')|map(attribute='n')|join }}")
+        assert tmpl.render(items=items) == "a"
+
+    def test_rejectattr_without_test_keeps_falsy_dict_items(self, env):
+        items = [{"on": True, "n": "a"}, {"on": False, "n": "b"}, {"n": "c"}]
+        tmpl = env.from_string("{{ items|rejectattr('on')|map(attribute='n')|join }}")
+        assert tmpl.render(items=items) == "bc"
+
+    def test_selectattr_with_test_reads_dict_keys(self, env):
+        items = [{"n": "a"}, {"n": "b"}]
+        tmpl = env.from_string("{{ items|selectattr('n', 'eq', 'b')|map(attribute='n')|join }}")
+        assert tmpl.render(items=items) == "b"
 
 
 class TestNumericFilters:
@@ -529,6 +563,84 @@ class TestAttributeFilters:
         )
         result = tmpl.render(items=items)
         assert "fruit:" in result and "apple" in result
+
+
+_AGE_ROWS = ({"n": "a", "age": 10}, {"n": "b", "age": 20}, {"n": "c", "age": 18})
+
+
+class TestSelectionTests:
+    """select, reject, selectattr, and rejectattr apply the named test.
+
+    Comparison tests used to fall back to a truthiness check, so
+    rejectattr("age", "lt", 18) kept or dropped items by whether age was
+    non-zero.
+    """
+
+    @pytest.mark.parametrize(
+        ("expr", "expected"),
+        [
+            ("selectattr('age', 'lt', 18)", "a"),
+            ("selectattr('age', 'lessthan', 18)", "a"),
+            ("selectattr('age', 'le', 18)", "ac"),
+            ("selectattr('age', 'gt', 10)", "bc"),
+            ("selectattr('age', 'greaterthan', 18)", "b"),
+            ("selectattr('age', 'ge', 18)", "bc"),
+            ("selectattr('age', 'ne', 20)", "ac"),
+            ("selectattr('n', 'in', ['a', 'c'])", "ac"),
+            ("rejectattr('age', 'lt', 18)", "bc"),
+            ("rejectattr('age', 'ge', 18)", "a"),
+        ],
+    )
+    def test_attr_filters_compare(self, env, expr, expected):
+        tmpl = env.from_string(f"{{{{ rows | {expr} | map(attribute='n') | join }}}}")
+        assert tmpl.render(rows=_AGE_ROWS) == expected
+
+    @pytest.mark.parametrize(
+        ("expr", "expected"),
+        [
+            ("select('lt', 3)", "[1, 2]"),
+            ("select('gt', 3)", "[4, 5]"),
+            ("reject('le', 3)", "[4, 5]"),
+            ("select('ne', 3)", "[1, 2, 4, 5]"),
+        ],
+    )
+    def test_select_reject_compare(self, env, expr, expected):
+        tmpl = env.from_string(f"{{{{ items | {expr} | list }}}}")
+        assert tmpl.render(items=[1, 2, 3, 4, 5]) == expected
+
+    def test_sameas_is_identity(self, env):
+        a, b = [1], [1]
+        tmpl = env.from_string("{{ items | select('sameas', target) | list | length }}")
+        assert tmpl.render(items=[a, b], target=a) == "1"
+
+    def test_existing_filter_friendly_tests_unchanged(self, env):
+        """odd on a non-integer stays False instead of raising."""
+        tmpl = env.from_string("{{ items | select('odd') | list }}")
+        assert tmpl.render(items=[1, "x", 3, None]) == "[1, 3]"
+
+    def test_unknown_test_raises(self, env):
+        from kida.exceptions import ErrorCode, TemplateRuntimeError
+
+        tmpl = env.from_string("{{ rows | selectattr('age', 'prime') | list }}")
+        with pytest.raises(TemplateRuntimeError, match="Unknown test 'prime'") as exc:
+            tmpl.render(rows=_AGE_ROWS)
+        assert exc.value.code is ErrorCode.FILTER_ERROR
+        assert "add_test" in (exc.value.suggestion or "")
+
+    def test_comparison_on_none_raises(self, env):
+        from kida.exceptions import ErrorCode, TemplateRuntimeError
+
+        tmpl = env.from_string("{{ rows | selectattr('age', 'lt', 18) | list }}")
+        with pytest.raises(TemplateRuntimeError, match="Test 'lt' failed on NoneType") as exc:
+            tmpl.render(rows=[{"age": None}])
+        assert exc.value.code is ErrorCode.FILTER_ERROR
+
+    def test_missing_comparison_argument_raises(self, env):
+        from kida.exceptions import TemplateRuntimeError
+
+        tmpl = env.from_string("{{ items | select('gt') | list }}")
+        with pytest.raises(TemplateRuntimeError, match="Test 'gt' failed"):
+            tmpl.render(items=[1])
 
 
 class TestDefaultFilter:
@@ -742,6 +854,46 @@ class TestJsonFilter:
         # Round-trip: JSON.parse decodes \u003c back to <
         assert json.loads(result) == data
 
+    def test_tojson_escapes_html_significant_characters(self, env):
+        """tojson escapes <, >, & and ' as unicode escapes that JSON decodes back."""
+        data = {"x": "<a> & 'b'"}
+        result = env.from_string("{{ data|tojson }}").render(data=data)
+        for raw in ("<", ">", "&", "'"):
+            assert raw not in result
+        assert result == '{"x": "\\u003ca\\u003e \\u0026 \\u0027b\\u0027"}'
+        assert json.loads(result) == data
+
+    def test_tojson_script_breakout_is_neutralised(self, env):
+        """A </script> inside data cannot end the surrounding script block."""
+        data = {"x": "</script><script>alert(1)</script>"}
+        page = env.from_string("<script>const d = {{ data|tojson }};</script>").render(data=data)
+        assert page.lower().count("</script>") == 1
+        assert page.lower().count("<script>") == 1
+
+    def test_tojson_html_comment_opener_is_neutralised(self, env):
+        """<!--<script> inside data cannot put the script block into its escaped state."""
+        data = {"x": "<!--<script>"}
+        result = env.from_string("{{ data|tojson }}").render(data=data)
+        assert "<!--" not in result
+        assert "<script" not in result.lower()
+        assert json.loads(result) == data
+
+    def test_tojson_single_quoted_attribute_breakout_is_neutralised(self, env):
+        """An apostrophe in data cannot end a single-quoted attribute."""
+        data = {"x": "' onmouseover='alert(1)"}
+        page = env.from_string("<div data-x='{{ data|tojson }}'></div>").render(data=data)
+        assert page.count("'") == 2
+        value = page.split("'")[1]
+        assert json.loads(value) == data
+
+    def test_tojson_attr_mode_unchanged(self, env):
+        """attr=true still entity-encodes for double-quoted attributes."""
+        data = {"x": "<a> & 'b'"}
+        result = env.from_string("{{ data|tojson(attr=true) }}").render(data=data)
+        assert result == "{&quot;x&quot;: &quot;&lt;a&gt; &amp; &#39;b&#39;&quot;}"
+        assert "\\u003c" not in result
+        assert json.loads(html.unescape(result)) == data
+
     def test_tojson_escapes_script_close_case_insensitive(self, env):
         """tojson escapes all </ sequences, not just </script>."""
         data = {"x": "</Script>", "y": "</style>"}
@@ -823,3 +975,180 @@ class TestCustomFilters:
         env_custom.add_filter("upper", custom_upper)
         tmpl = env_custom.from_string('{{ "hello"|upper }}')
         assert tmpl.render() == "HELLO!"
+
+
+class _Row:
+    """Object row for attribute-resolution tests."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+def _dict_rows(values, key="n"):
+    return [{key: v} for v in values]
+
+
+def _object_rows(values, key="n"):
+    return [_Row(**{key: v}) for v in values]
+
+
+def _dotted_dict_rows(values, key="n"):
+    return [{"stats": {key: v}} for v in values]
+
+
+def _dotted_object_rows(values, key="n"):
+    return [_Row(stats=_Row(**{key: v})) for v in values]
+
+
+_ROW_SHAPES = {
+    "dict": (_dict_rows, "n"),
+    "object": (_object_rows, "n"),
+    "dotted-dict": (_dotted_dict_rows, "stats.n"),
+    "dotted-object": (_dotted_object_rows, "stats.n"),
+}
+
+
+class TestAttributeResolution:
+    """Every attribute= filter resolves fields the way map(attribute=...) does.
+
+    Rows may be mappings (read by key), objects (read by attribute) or either
+    behind a dotted path. Reducing filters (sum, min, max) raise on a missing
+    field; selection, ordering and grouping filters treat it as None.
+    """
+
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_sum_reads_field(self, env, shape):
+        make, path = _ROW_SHAPES[shape]
+        tmpl = env.from_string(f"{{{{ rows | sum(attribute='{path}') }}}}")
+        assert tmpl.render(rows=make([1, 14])) == "15"
+
+    def test_sum_matches_map_then_sum(self, env):
+        """The Orrery reproduction: both spellings give 15."""
+        rows = [{"n": 1}, {"n": 14}]
+        direct = env.from_string('{{ rows | sum(attribute="n") }}').render(rows=rows)
+        mapped = env.from_string('{{ rows | map(attribute="n") | sum }}').render(rows=rows)
+        assert direct == mapped == "15"
+
+    def test_sum_keeps_start(self, env):
+        tmpl = env.from_string("{{ rows | sum(attribute='n', start=10) }}")
+        assert tmpl.render(rows=_dict_rows([1, 2])) == "13"
+
+    def test_sum_prefers_mapping_key_over_dict_method(self, env):
+        tmpl = env.from_string("{{ rows | sum(attribute='items') }}")
+        assert tmpl.render(rows=[{"items": 2}, {"items": 3}]) == "5"
+
+    def test_integer_path_segment_indexes_sequences(self, env):
+        tmpl = env.from_string("{{ rows | sum(attribute='scores.1') }}")
+        assert tmpl.render(rows=[{"scores": [9, 1]}, {"scores": [9, 2]}]) == "3"
+
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_min_max_read_field(self, env, shape):
+        make, path = _ROW_SHAPES[shape]
+        rows = make([3, 1, 2])
+        tmpl = env.from_string(
+            f"{{{{ (rows | min(attribute='{path}')) == rows[1] }}}} "
+            f"{{{{ (rows | max(attribute='{path}')) == rows[0] }}}}"
+        )
+        assert tmpl.render(rows=rows) == "True True"
+
+    @pytest.mark.parametrize("name", ["sum", "min", "max"])
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_reducers_raise_on_missing_field(self, env, name, shape):
+        from kida.exceptions import ErrorCode, TemplateRuntimeError
+
+        make, path = _ROW_SHAPES[shape]
+        rows = [*make([1]), *make([2], key="other")]
+        tmpl = env.from_string(f"{{{{ rows | {name}(attribute='{path}') }}}}")
+        with pytest.raises(TemplateRuntimeError) as exc:
+            tmpl.render(rows=rows)
+        assert exc.value.code is ErrorCode.FILTER_ERROR
+        assert f"Filter '{name}' found no field '{path}' on item 1" in str(exc.value)
+        assert "selectattr" in (exc.value.suggestion or "")
+
+    def test_reducers_raise_when_dotted_parent_is_none(self, env):
+        from kida.exceptions import TemplateRuntimeError
+
+        tmpl = env.from_string("{{ rows | sum(attribute='stats.n') }}")
+        with pytest.raises(TemplateRuntimeError, match=r"no field 'stats\.n' on item 0"):
+            tmpl.render(rows=[{"stats": None}])
+
+    def test_selectattr_drops_missing_before_sum(self, env):
+        rows = [{"n": 1}, {"m": 5}, {"n": 14}]
+        tmpl = env.from_string("{{ rows | selectattr('n', 'defined') | sum(attribute='n') }}")
+        assert tmpl.render(rows=rows) == "15"
+
+    def test_min_max_keep_none_warning(self, env):
+        """A present None value is not a missing field: it still warns and counts as 0."""
+        from kida.exceptions import CoercionWarning
+
+        tmpl = env.from_string("{{ (rows | min(attribute='n')).k }}")
+        with pytest.warns(CoercionWarning, match="None for attribute 'n'"):
+            assert tmpl.render(rows=[{"n": 5, "k": "a"}, {"n": None, "k": "b"}]) == "b"
+
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_map_reads_field(self, env, shape):
+        make, path = _ROW_SHAPES[shape]
+        tmpl = env.from_string(f"{{{{ rows | map(attribute='{path}') | join(',') }}}}")
+        assert tmpl.render(rows=make([1, 2])) == "1,2"
+
+    def test_map_renders_missing_as_empty(self, env):
+        tmpl = env.from_string("{{ rows | map(attribute='stats.n') | join(',') }}")
+        assert tmpl.render(rows=[{"stats": {"n": 1}}, {"stats": None}, {}]) == "1,,"
+
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_sort_reads_field(self, env, shape):
+        make, path = _ROW_SHAPES[shape]
+        tmpl = env.from_string(
+            f"{{{{ rows | sort(attribute='{path}') | map(attribute='{path}') | join }}}}"
+        )
+        assert tmpl.render(rows=make([3, 1, 2])) == "123"
+
+    def test_sort_puts_missing_last(self, env):
+        rows = [{"n": 2}, {}, {"n": 1}]
+        tmpl = env.from_string("{{ rows | sort(attribute='n') | map(attribute='n') | join(',') }}")
+        assert tmpl.render(rows=rows) == "1,2,"
+
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_groupby_reads_field(self, env, shape):
+        make, path = _ROW_SHAPES[shape]
+        tmpl = env.from_string(
+            f"{{% for g in rows | groupby('{path}') %}}{{{{ g.grouper }}}}:{{{{ g.list | length }}}};{{% end %}}"
+        )
+        assert tmpl.render(rows=make([2, 1, 2])) == "1:1;2:2;"
+
+    def test_groupby_groups_missing_last(self, env):
+        tmpl = env.from_string(
+            "{% for g in rows | groupby('n') %}{{ g.grouper }}:{{ g.list | length }};{% end %}"
+        )
+        assert tmpl.render(rows=[{}, {"n": 1}]) == "1:1;:1;"
+
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_unique_reads_field(self, env, shape):
+        """Dict rows used to collapse to one item: every row resolved to None."""
+        make, path = _ROW_SHAPES[shape]
+        tmpl = env.from_string(
+            f"{{{{ rows | unique(attribute='{path}') | map(attribute='{path}') | join(',') }}}}"
+        )
+        assert tmpl.render(rows=make([1, 2, 1, 3])) == "1,2,3"
+
+    def test_unique_keeps_one_missing(self, env):
+        tmpl = env.from_string("{{ rows | unique(attribute='n') | length }}")
+        assert tmpl.render(rows=[{}, {"n": 1}, {}]) == "2"
+
+    @pytest.mark.parametrize("shape", _ROW_SHAPES)
+    def test_selectattr_rejectattr_read_field(self, env, shape):
+        make, path = _ROW_SHAPES[shape]
+        rows = make([0, 1, 2])
+        sel = env.from_string(
+            f"{{{{ rows | selectattr('{path}') | map(attribute='{path}') | join }}}}"
+        )
+        rej = env.from_string(
+            f"{{{{ rows | rejectattr('{path}', 'eq', 2) | map(attribute='{path}') | join }}}}"
+        )
+        assert sel.render(rows=rows) == "12"
+        assert rej.render(rows=rows) == "01"
+
+    def test_selectattr_treats_missing_dotted_as_undefined(self, env):
+        rows = [{"stats": {"n": 1}}, {"stats": None}, {}]
+        tmpl = env.from_string("{{ rows | selectattr('stats.n', 'defined') | length }}")
+        assert tmpl.render(rows=rows) == "1"

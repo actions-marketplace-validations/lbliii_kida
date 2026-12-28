@@ -15,10 +15,12 @@ from collections.abc import Mapping
 from time import perf_counter as _perf_counter
 from typing import TYPE_CHECKING, Any, Never, cast
 
+from kida.exceptions import UndefinedError
 from kida.render_accumulator import RenderAccumulator
 from kida.render_accumulator import get_accumulator as _get_accumulator
 from kida.render_capture import get_capture as _get_capture
-from kida.utils.html import _SPACELESS_RE, Markup
+from kida.utils.html import Markup
+from kida.utils.html import spaceless as _html_spaceless
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -37,6 +39,9 @@ if TYPE_CHECKING:
 
 class _Undefined:
     """Sentinel for failed attribute access on objects.
+
+    Import the class as ``Undefined``. The class object keeps the name
+    ``_Undefined`` so exception text that includes the type name stays stable.
 
     - ``str(_Undefined())`` returns ``""`` (template output unchanged)
     - ``bool(_Undefined())`` returns ``False`` (falsy guard works)
@@ -95,17 +100,23 @@ class _Undefined:
 
 UNDEFINED = _Undefined()
 
+# Public alias for cross-package ``isinstance`` checks. Same class object.
+Undefined = _Undefined
+
 # Sentinel for dict.get() miss detection — avoids KeyError allocation on miss.
+# ``MISSING`` is the same object. Lookup treats ``value is MISSING`` as absence,
+# so the object identity is the protocol.
 _MISS = object()
+MISSING = _MISS
 
 
 def safe_getattr(obj: object, name: str) -> object:
     """Get attribute with dict fallback and None-safe handling.
 
     Resolution order:
-    - Dicts: subscript first (user data), getattr fallback (methods).
-      This prevents dict method names like ``items``, ``keys``,
-      ``values``, ``get`` from shadowing user data keys.
+    - Dicts and other Mappings: subscript first (user data), getattr
+      fallback (methods). This prevents dict method names like
+      ``items``, ``keys``, ``values``, ``get`` from shadowing user data keys.
     - Objects: getattr first, subscript fallback.
 
     None Handling (like Hugo/Go templates):
@@ -144,6 +155,20 @@ def safe_getattr(obj: object, name: str) -> object:
                 return "" if val is None else val
             except AttributeError:
                 return UNDEFINED
+    if isinstance(obj, Mapping):
+        # Non-dict mappings (UserDict, ChainMap, MappingProxyType, ...) follow
+        # the same key-first order as dicts, so keys named `items`, `keys`,
+        # `values` or `get` return the data, not the method.
+        try:
+            val = obj[name]  # ty: ignore[invalid-argument-type]
+        except KeyError:
+            pass
+        else:
+            return "" if val is None else val
+        val = getattr(obj, name, _MISS)
+        if val is not _MISS:
+            return "" if val is None else val
+        return UNDEFINED
     val = getattr(obj, name, _MISS)
     if val is not _MISS:
         return "" if val is None else val
@@ -210,7 +235,7 @@ def getitem_preserve_none(obj: object, key: object) -> object:
 
 
 # =============================================================================
-# Strict Attribute Access (opt-in via Environment(strict_undefined=True))
+# Strict Attribute Access (the default; Environment(strict_undefined=False) opts out)
 # =============================================================================
 # These variants raise UndefinedError on missing attributes instead of
 # returning UNDEFINED/"". Used when the user wants to catch template typos.
@@ -218,7 +243,7 @@ def getitem_preserve_none(obj: object, key: object) -> object:
 
 def _raise_undefined_attr(obj: object, name: str, *, preserve_none: bool = False) -> Never:
     """Raise UndefinedError for missing attribute/key access."""
-    from kida.exceptions import UndefinedError, build_source_snippet
+    from kida.exceptions import build_source_snippet
     from kida.render_context import get_render_context
 
     render_ctx = get_render_context()
@@ -232,9 +257,13 @@ def _raise_undefined_attr(obj: object, name: str, *, preserve_none: bool = False
 
     obj_type = type(obj).__name__
     qual_name = name if obj is None else f"{obj_type}.{name}"
+    if type(obj) is str and obj == "":
+        # An attribute whose value is None reads back as "" (see strict_getattr), so
+        # a chain through it ends here. Say so instead of blaming the str type.
+        qual_name = f"(None or empty value).{name}"
     if isinstance(obj, Mapping):
         available_names = frozenset(f"{obj_type}.{key}" for key in obj if isinstance(key, str))
-    elif obj is None:
+    elif obj is None or (type(obj) is str and obj == ""):
         available_names = frozenset()
     else:
         available_names = frozenset(
@@ -257,8 +286,8 @@ def _raise_undefined_attr(obj: object, name: str, *, preserve_none: bool = False
 def strict_getattr(obj: object, name: str) -> object:
     """Like safe_getattr but raises UndefinedError on missing attributes.
 
-    Used when Environment(strict_undefined=True) to catch typos in attribute
-    access at render time.
+    Used when Environment(strict_undefined=True), the default, to catch typos in
+    attribute access at render time.
     """
     if obj is None:
         _raise_undefined_attr(obj, name)
@@ -280,6 +309,18 @@ def strict_getattr(obj: object, name: str) -> object:
                 return "" if val is None else val
             except AttributeError:
                 _raise_undefined_attr(obj, name)
+    if isinstance(obj, Mapping):
+        # Same key-first order as dicts (see safe_getattr).
+        try:
+            val = obj[name]  # ty: ignore[invalid-argument-type]
+        except KeyError:
+            pass
+        else:
+            return "" if val is None else val
+        val = getattr(obj, name, _MISS)
+        if val is not _MISS:
+            return "" if val is None else val
+        _raise_undefined_attr(obj, name)
     val = getattr(obj, name, _MISS)
     if val is not _MISS:
         return "" if val is None else val
@@ -456,7 +497,7 @@ def lookup(ctx: dict[str, Any], var_name: str) -> Any:
     except KeyError:
         # Defer imports to error path — avoids ~4 dict lookups per call
         # on the hot path (sys.modules + getattr per import).
-        from kida.exceptions import UndefinedError, build_source_snippet
+        from kida.exceptions import build_source_snippet
         from kida.render_context import get_render_context
 
         # Get template context from RenderContext for better error messages
@@ -480,11 +521,13 @@ def lookup(ctx: dict[str, Any], var_name: str) -> Any:
         ) from None
 
 
-def lookup_scope(ctx: dict[str, Any], scope_stack: list[dict[str, Any]], var_name: str) -> Any:
+def lookup_scope(
+    ctx: dict[str, Any], scope_stack: list[dict[str, Any]], var_name: str, optional: bool = False
+) -> Any:
     """Lookup variable in scope stack (top to bottom), then ctx.
 
     Checks scopes from innermost to outermost, then falls back to ctx.
-    Raises UndefinedError if not found (strict mode).
+    Direct optional reads return UNDEFINED on a miss. Ordinary reads stay strict.
     """
     # Fast path: when scope_stack is empty (the common case at top level
     # and in templates without {% set %} inside control flow), skip the
@@ -498,8 +541,11 @@ def lookup_scope(ctx: dict[str, Any], scope_stack: list[dict[str, Any]], var_nam
     if var_name in ctx:
         return ctx[var_name]
 
+    if optional:
+        return UNDEFINED
+
     # Not found - raise UndefinedError with available names for suggestions
-    from kida.exceptions import UndefinedError, build_source_snippet
+    from kida.exceptions import build_source_snippet
     from kida.render_context import get_render_context
 
     render_ctx = get_render_context()
@@ -545,8 +591,6 @@ def default_safe(
     Returns:
         The value if defined and valid, otherwise the default
     """
-    from kida.exceptions import UndefinedError
-
     try:
         value = value_fn()
     except UndefinedError:
@@ -582,13 +626,22 @@ def is_defined(value_fn: Callable[[], object]) -> bool:
     Returns:
         True if the value is defined, False otherwise
     """
-    from kida.exceptions import UndefinedError
-
     try:
         value = value_fn()
         return value is not None and not isinstance(value, _Undefined)
     except UndefinedError:
         return False
+
+
+def coalesce_attr(
+    getter: Callable[[object, str], object], obj: object, name: str, fallback: object
+) -> object:
+    """Evaluate a local's attribute with a literal fallback and the active getter."""
+    try:
+        value = getter(obj, name)
+    except UndefinedError:
+        return fallback
+    return fallback if value is None or isinstance(value, _Undefined) else value
 
 
 def null_coalesce(left_fn: Callable[[], object], right_fn: Callable[[], object]) -> object:
@@ -608,8 +661,6 @@ def null_coalesce(left_fn: Callable[[], object], right_fn: Callable[[], object])
     Returns:
         The left value if defined and not None, otherwise the right value
     """
-    from kida.exceptions import UndefinedError
-
     try:
         value = left_fn()
     except UndefinedError:
@@ -632,7 +683,7 @@ def spaceless(html: str) -> str:
         {% end %}
         Output: <ul><li>a</li></ul>
     """
-    return _SPACELESS_RE.sub("><", html).strip()
+    return _html_spaceless(html)
 
 
 def add_polymorphic(left: Any, right: Any) -> str:

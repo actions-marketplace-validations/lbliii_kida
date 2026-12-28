@@ -1,6 +1,7 @@
 ---
-title: Control Flow
-description: Conditionals, loops, and pattern matching in Kida templates
+title: Kida loops, conditionals and variable scope
+nav_title: Control Flow
+description: Count items in a Kida loop, compare export with Jinja2 namespace and see why a counter can reset after a for loop. Includes conditionals and pattern matching.
 draft: false
 weight: 20
 lang: en
@@ -17,7 +18,9 @@ keywords:
 icon: git-branch
 ---
 
-# Control Flow
+<span id="control-flow"></span>
+
+If a counter looks right inside a loop but shows zero afterward, [follow the same three checks through Jinja2 and Kida](#why-a-jinja2-loop-counter-resets).
 
 ## Conditionals
 
@@ -234,6 +237,62 @@ scoping keywords:
 `??=` checks for both undefined and `None`. It does **not** treat falsy values
 like `0`, `""`, or `False` as missing — only `None` and truly undefined variables.
 
+## Why a Jinja2 loop counter resets
+
+A build has three checks. The first and last pass. You expect the footer to say `2 passed`, but it says `0 passed`. Print the counter on each row to see when the total disappears.
+
+Render this Jinja2 template with `checks = [True, False, True]`.
+
+```jinja2
+{% set n = 0 %}
+{% for done in checks %}
+  {% if done %}{% set n = n + 1 %}{% endif %}
+  {{ n }}
+{% endfor %}
+{{ n }} passed
+```
+
+Read across each row. The middle column is what the broken template prints. The last column is the running total you wanted.
+
+| Check | Local `n` | Running total |
+|---|---:|---:|
+| First passes | 1 | 1 |
+| Second fails | 0 | 1 |
+| Third passes | 1 | 2 |
+| Footer | 0 | 2 |
+
+The first increment worked. The next iteration starts with the outer `n`, which is still zero. In Jinja2 a `for` loop introduces a local assignment scope. The `if` inside it adds no extra scope.
+
+### Do you need the total on every row?
+
+If the footer is the only place that uses the number, count the true values directly with `{{ checks | select | list | length }}`. For row numbers, use `{{ loop.index }}`. It counts every row, including failed checks.
+
+For a running total, keep one [Jinja namespace](https://jinja.palletsprojects.com/en/stable/templates/#assignments) outside the loop. Each iteration updates the same object's `n` attribute.
+
+```jinja2
+{% set ns = namespace(n=0) %}
+{% for done in checks %}
+  {% if done %}{% set ns.n = ns.n + 1 %}{% endif %}
+  {{ ns.n }}
+{% endfor %}
+{{ ns.n }} passed
+```
+
+### Carry the count into the footer in Kida
+
+In Kida, `export` writes back to the template even from inside both the `if` and the `for`. Keep the same input and change just the way you store the count.
+
+```kida
+{% let n = 0 %}
+{% for done in checks %}
+  {% if done %}{% export n = n + 1 %}{% end %}
+  {{ n }}
+{% end %}
+{{ n }} passed
+```
+
+Both fixes print `1`, `1`, `2` and then `2 passed`. Try an empty list as a second check. The footer still has its initial value and reads `0 passed`.
+
 ## Whitespace Control
 
 Trim whitespace with `-`:
@@ -248,6 +307,51 @@ Trim whitespace with `-`:
 - `-%}` trims whitespace after the tag
 - `{{-` trims whitespace before the expression
 - `-}}` trims whitespace after the expression
+
+### Why does Jinja2 leave extra blank lines?
+
+A receipt needs three lines. When you add a condition around “Paid”,
+two blank lines appear in the email. Make the spaces visible before
+changing the template. In a Python environment with `jinja2` and
+`kida-templates` installed, run this comparison.
+
+```python
+import jinja2
+import kida
+
+source = "Order\n  {% if paid %}\n  Paid\n  {% endif %}\nEnd"
+plain = jinja2.Environment()
+trimmed = jinja2.Environment(trim_blocks=True, lstrip_blocks=True)
+for env in (plain, trimmed):
+    print(repr(env.from_string(source).render(paid=True)))
+
+receipt = kida.Environment().from_string(
+    "Order\n{% if paid %}  Paid\n{% endif %}End"
+)
+assert receipt.render(paid=True) == "Order\n  Paid\nEnd"
+assert receipt.render(paid=False) == "Order\nEnd"
+```
+
+```text
+Default Jinja2     Both settings       Key
+Order              Order               ·  one space
+··                 ··Paid
+··Paid             End
+··
+End
+```
+
+The default rendering keeps indentation before each tag and the
+newline after it. [Jinja's whitespace controls](https://jinja.palletsprojects.com/en/stable/templates/#whitespace-control)
+handle them separately. `lstrip_blocks` clears the leading indentation
+on the tag line. `trim_blocks` removes the first newline after the tag.
+
+In the Kida version the line break after “Paid” belongs to the
+condition. Remove that line break and the paid receipt says “PaidEnd”.
+Check both branches before using a minus sign to trim a whole region.
+
+[Toggle each setting on the receipt](https://lbliii.github.io/lbliii/jinja-whitespace-visualizer/)
+to see exactly which spaces survive.
 
 ### Whitespace Trim vs Negative Numbers
 

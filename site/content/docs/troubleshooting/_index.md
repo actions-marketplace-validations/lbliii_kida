@@ -1,6 +1,6 @@
 ---
-title: Troubleshooting
-description: Common errors and how to fix them
+title: "Troubleshoot Kida template errors"
+description: "Choose a fix for a missing template, an undefined value or a circular macro import."
 draft: false
 weight: 70
 lang: en
@@ -15,11 +15,12 @@ category: troubleshooting
 cascade:
   type: doc
 icon: alert-triangle
+nav_title: "Troubleshooting"
 ---
 
-# Troubleshooting
+# Troubleshoot Kida template errors
 
-Common errors and solutions.
+Start with the error you see or [look up its code](/docs/errors/).
 
 :::{cards}
 :columns: 2
@@ -49,8 +50,8 @@ Template loading and path issues.
 :::{card} render_block and Def Scope
 :icon: layers
 :link: /docs/troubleshooting/render-block-scope/
-:description: Blocks don't inherit defs
-Split defs into a separate file when using render_block.
+:description: A fragment fails after a successful page render
+Check the arguments passed to `render_block()`.
 :::{/card}
 
 :::{/cards}

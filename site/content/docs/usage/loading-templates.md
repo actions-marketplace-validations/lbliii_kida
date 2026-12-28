@@ -1,6 +1,6 @@
 ---
-title: Loading Templates
-description: Template loaders and search paths
+title: "Load Kida templates from files and search paths"
+description: "Choose a template loader and set the directories it searches when your app requests a file."
 draft: false
 weight: 10
 lang: en
@@ -16,11 +16,14 @@ keywords:
 - prefix
 - loading
 icon: folder
+nav_title: "Loading Templates"
 ---
 
-# Loading Templates
+# Load Kida templates from files and search paths
 
-Kida provides several ways to load templates.
+Use `env.from_string(source)` for a short snippet. For a file,
+give the environment a loader and pass a name relative to its search
+directory to `get_template()`. [Run the file example](/docs/get-started/quickstart/).
 
 ## FileSystemLoader
 
@@ -228,7 +231,7 @@ html = template.render(name="World")
 
 ## Custom Loaders
 
-Implement the Loader protocol:
+Implement the Loader protocol. Kida checks it when the loader is passed to `Environment` or assigned to `env.loader`: `get_source(name)` and `list_templates()` must both be callable in that shape, or registration raises `TypeError`.
 
 ```python
 from kida import Environment, TemplateNotFoundError
@@ -320,6 +323,21 @@ is compiled from source or loaded from cache. Component call-validation warnings
 are recomputed against the current imported component signatures. Cache records
 are versioned; incompatible or malformed records are treated as misses and
 replaced atomically.
+
+### Frozen and Read-Only Apps
+
+When no `bytecode_cache` is passed, a `FileSystemLoader` environment caches in
+`<first path>/__pycache__/kida/`. Inside a frozen app (PyInstaller and similar),
+or when that directory is not writable, Kida uses a per-user cache directory
+instead (`~/Library/Caches/kida` on macOS, `$XDG_CACHE_HOME/kida` or
+`~/.cache/kida` on Linux, `%LOCALAPPDATA%\kida` on Windows). It never writes
+inside the app bundle, and a cache that cannot be created is skipped.
+
+Kida ships a PyInstaller hook, so `pyinstaller` collects Kida's built-in
+templates and package metadata without `--collect-data` or `--copy-metadata`
+flags. Your own template directories still need `--add-data` (or the
+equivalent in your spec file). If a `PackageLoader` directory was not
+collected, Kida raises `TemplateNotFoundError` and says so.
 
 ## See Also
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kida-templates"
-version = "0.12.0"
+version = "0.16.1"
 description = "Pure-Python server-side components with typed props, named slots, and static validation"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -35,6 +35,9 @@ kida = "kida.cli:main"
 [project.entry-points."babel.extractors"]
 kida = "kida.babel:extract"
 
+[project.entry-points.pyinstaller40]
+hook-dirs = "kida.contrib.pyinstaller:get_hook_dirs"
+
 [project.urls]
 Homepage = "https://lbliii.github.io/kida/"
 Documentation = "https://lbliii.github.io/kida/"
@@ -43,6 +46,17 @@ Changelog = "https://github.com/lbliii/kida/blob/main/CHANGELOG.md"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+# Built-in templates loaded at runtime (readme presets, terminal and markdown
+# components). Without this, wheels ship only the Python modules.
+kida = [
+    "py.typed",
+    "readme/*.kida",
+    "readme/presets/*.kida",
+    "terminal/components.txt",
+    "markdown/components.md",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "examples"]
@@ -97,6 +111,8 @@ unresolved-import = "ignore"
 [tool.ruff]
 line-length = 100
 target-version = "py314"
+# Verbatim shared report tool. Kept out of lint and format so the copy stays byte-identical.
+extend-exclude = ["scripts/graphify_baseline.py"]
 
 [tool.ruff.lint]
 # Enable Python upgrade rules and other quality checks
@@ -127,6 +143,7 @@ ignore = ["E501"] # Line length handled by formatter
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]   # Allow unused imports in __init__ files
 "tests/**/*.py" = ["S101", "S110", "S112", "T201", "TC003"]  # Allow assert, print, except: pass, except: continue, and runtime stdlib imports in tests
+"src/kida/contrib/hook-kida.py" = ["N999"]  # PyInstaller requires the hook-<module>.py file name
 "src/kida/cli.py" = ["T201"]  # CLI legitimately uses print()
 "src/kida/environment/filters/_debug.py" = ["T201"]  # Debug filter uses print()
 "benchmarks/**/*.py" = ["T201"]  # Benchmarks legitimately use print()

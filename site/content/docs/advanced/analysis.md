@@ -1,5 +1,6 @@
 ---
-title: Static Analysis
+title: "Check template dependencies before rendering with Kida"
+nav_title: Static Analysis
 description: Analyze templates for dependencies, purity, and caching potential
 draft: false
 weight: 10
@@ -24,7 +25,40 @@ icon: magnifying-glass
 
 Kida can statically analyze compiled templates to extract dependency information,
 determine output purity, and recommend caching strategies — all without rendering.
-No other Python template engine provides this capability.
+
+## Did a field rename break the template?
+
+The profile team replaces `user.name` with `user.display_name`. Both versions
+of the page still need a user and a book list. A check for missing top-level
+names stays green. Does the template still read the retired field?
+
+[Compare the two versions](https://lbliii.github.io/lbliii/jinja-template-variables/#compare).
+The download renders the same book list with Jinja 3.1.6 and Kida 0.16.1.
+Before rendering, it asks each engine what the caller needs to provide.
+
+| Check | Before | After |
+|---|---|---|
+| [Jinja's undeclared names](https://jinja.palletsprojects.com/en/stable/api/#jinja2.meta.find_undeclared_variables) | books, user | books, user |
+| Kida `required_context()` | books, user | books, user |
+| Kida `depends_on()` | books, user.name | books, user.display_name |
+
+Turn the last row into a check you can run before you remove the field.
+
+```python
+from kida import Environment
+
+template = Environment().from_string(
+    "{{ user.display_name }}{% for book in books %} · {{ book.title }}{% end %}"
+)
+assert "user.name" not in template.depends_on()
+assert "user.display_name" in template.depends_on()
+```
+
+Change `display_name` back to `name` in the template. The first assertion
+now fails without a database or a sample user. If you only need the root
+names, either engine handles that question. For a computed key such as
+`user[field]`, keep a render test with real data. The static path check
+cannot tell you the value of `field`.
 
 ## What Analysis Provides
 
@@ -283,7 +317,13 @@ uv run python examples/encapsulation_loop/app.py --measure --rounds 5
 
 ### Dependencies
 
-The dependency walker extracts every context variable path a template accesses.
+The dependency walker extracts every context variable path a template reads
+from the outside. Names the template assigns itself — `{% let %}`, `{% set %}`,
+loop targets, `{% with %}` bindings, `{% def %}` parameters, and slot
+bindings — are not included. A name that is read *before* it is assigned still
+counts, and an assignment inside a conditional or loop does not hide a later
+read, because that assignment may not run.
+
 Results are *conservative*: they may include paths not taken at runtime (e.g.,
 both branches of an `{% if %}`) but never miss a path that is used.
 
@@ -625,7 +665,7 @@ See [Framework Integration](/docs/usage/framework-integration/) for the full ada
 | `audit_escaping()` | `(template_or_ast, include_output_sites=True) -> list[EscapeAuditFinding]` | Static escape and trusted-markup findings |
 | `lint_privacy()` | `(template_or_ast) -> list[PrivacyFinding]` | Sensitive path, secret literal, and broad-output findings |
 | `block_metadata()` | `() -> dict[str, BlockMetadata]` | Per-block analysis results |
-| `template_metadata()` | `() -> TemplateMetadata \| None` | Full template analysis |
+| `template_metadata(follow_extends=False)` | `(*, follow_extends: bool = False) -> TemplateMetadata \| None` | This template's analysis. The parent is loaded only when `follow_extends` is true |
 | `is_cacheable()` | `(block_name: str \| None) -> bool` | Cache safety check |
 | `list_blocks()` | `() -> list[str]` | Block names in template |
 

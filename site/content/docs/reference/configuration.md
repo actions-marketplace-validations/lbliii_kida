@@ -1,6 +1,6 @@
 ---
-title: Configuration
-description: All Environment configuration options
+title: "Configure a Kida template environment"
+description: "Compare Environment options for template search paths, HTML escaping, automatic reload and caching."
 draft: false
 weight: 40
 lang: en
@@ -13,11 +13,12 @@ keywords:
 - options
 - environment
 icon: settings
+nav_title: "Configuration"
 ---
 
-# Configuration
+# Configure a Kida template environment
 
-All Environment configuration options.
+Set the loader on `Environment` to choose where Kida looks for files. The example below also enables HTML escaping and automatic reload, then sets separate limits for templates and fragments.
 
 ## Environment Constructor
 
@@ -186,6 +187,15 @@ Bytecode cache files are trusted application state. Store them in an
 application-owned directory, not a shared or user-writable location: cache files
 contain marshalled code and serialized compiler data, and the sandbox does not
 treat bytecode cache contents as untrusted input.
+
+`BytecodeCache(directory, readonly=True)` never creates or modifies files. Pair
+it with `auto_reload=False` and a manifest from `Environment.precompile` (or
+`kida compile`) to load by template name and ABI tag without hashing source.
+A missing manifest entry or an ABI mismatch raises `PrecompiledCacheError`.
+`on_mismatch="recompile"` compiles from source in memory instead. Writable
+caches ignore `on_mismatch`. The ABI tag ends its Python segment with `t` on a
+free-threaded build. See the [API reference](/docs/reference/api/) and
+[CLI reference](/docs/reference/cli/).
 
 ### static_context
 
@@ -452,6 +462,22 @@ env = Environment(
 ```
 
 Exceeding these limits raises `TemplateRuntimeError`. See [[docs/advanced/security|Security Hardening]] for details.
+
+### max_int_bits / max_sequence_size
+
+Arithmetic size guards. Template arithmetic that would build an absurdly large value raises `SizeLimitError` (`K-RUN-018`) *before* the value is built, whether the operands are literals or arrive through the render context. They cover `**` and integer `*` (result width), `*` repetition of str, bytes, list and tuple, growth by `+` and `~`, `range()`, and the `center`, `indent`, `batch` and `slice` filters.
+
+| Option | Type | Default | Sandbox default | Description |
+|--------|------|---------|-----------------|-------------|
+| `max_int_bits` | `int \| None` | `1_000_000` | `100_000` | Widest integer a template may build |
+| `max_sequence_size` | `int \| None` | `10_000_000` | `1_000_000` | Longest str, list, tuple or range a template may build |
+
+```python
+env = Environment(max_int_bits=4096, max_sequence_size=100_000)
+env = Environment(max_int_bits=None)  # turn a limit off
+```
+
+The limits are read when a template is compiled. Set them when you create the Environment, or call `clear_cache()` after changing them. The compile-time constant folder never builds values past 65,536 bits or 100,000 items, and leaves anything bigger for render time.
 
 ### enable_htmx_helpers
 

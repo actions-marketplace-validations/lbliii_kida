@@ -1,6 +1,6 @@
 ---
-title: Custom Loaders
-description: Build custom template loaders
+title: "Write a custom template loader for Kida"
+description: "Connect a Python source of templates to Kida when the built-in loaders do not cover your storage layout."
 draft: false
 weight: 40
 lang: en
@@ -13,9 +13,10 @@ keywords:
 - extending
 - database
 icon: folder
+nav_title: "Custom Loaders"
 ---
 
-# Custom Loaders
+# Write a custom template loader for Kida
 
 Build custom loaders to load templates from databases, APIs, or other sources.
 
@@ -45,6 +46,8 @@ Return `str` for source only, `tuple[str, str | None]` for source + filename, or
 For complex loaders with state, implement the Loader protocol.
 
 ### Loader Protocol
+
+`Environment(loader=...)` and `env.loader = ...` check the loader before it is stored. Both methods below must be callable. `get_source` must accept the template name as its only required argument, because Kida calls `loader.get_source(name)`. `list_templates` must be callable with no arguments; return `[]` when the source cannot be enumerated. A missing method or a signature that cannot be called that way raises `TypeError` and names the method. Pass an instance, not the class. `FunctionLoader` checks that its function can be called as `load_func(name)`.
 
 Implement two methods:
 

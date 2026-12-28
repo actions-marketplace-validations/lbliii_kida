@@ -211,6 +211,43 @@ Wrap text at width.
 
 ## Collection Filters
 
+### Reading fields with `attribute=`
+
+`map`, `sum`, `min`, `max`, `sort`, `unique`, `groupby`, `selectattr`, and
+`rejectattr` all read an item's field the same way:
+
+- A mapping (such as a `dict`) is read by key, never by method, so
+  `attribute="items"` reads the `items` key.
+- Any other object is read by attribute.
+- A dotted path such as `"author.name"` reads one field at a time, and an
+  integer segment such as `"tags.0"` indexes a sequence.
+
+```kida
+{{ rows | sum(attribute="n") }}               {# rows = [{"n": 1}, {"n": 14}] → 15 #}
+{{ posts | sort(attribute="author.name") }}
+```
+
+A field is missing when a key or attribute is absent, or when a value along a
+dotted path is `None`. What happens next depends on the filter:
+
+| Filters | Missing field |
+| --- | --- |
+| `sum`, `min`, `max` | Raise `TemplateRuntimeError` (`K-RUN-002`) naming the item and field. |
+| `map` | Gives `""`. |
+| `sort`, `groupby` | Treated as `None`: sorted last, grouped together. |
+| `unique` | Treated as `None`, so items without the field count as one value. |
+| `selectattr`, `rejectattr` | Treated as `None`, so the `defined` test is false. |
+
+A reduction never counts a missing field as `0`. To total only the items that
+have the field, select them first:
+
+```kida
+{{ rows | selectattr("n", "defined") | sum(attribute="n") }}
+```
+
+A field that is present but `None` is not missing. `min` and `max` still treat
+it as `0` with a `CoercionWarning`.
+
 ### batch
 
 Group items into batches.
@@ -324,6 +361,12 @@ Reject items where attribute matches.
 {{ users | rejectattr("age", "lt", 18) | list }}
 ```
 
+`select`, `reject`, `selectattr`, and `rejectattr` take the name of a built-in
+test plus its arguments, such as `"lt", 18` or `"in", ["a", "b"]`. An unknown
+test name raises `TemplateRuntimeError` (`K-RUN-002`). So does a test that cannot
+compare its value, such as `lt` on `None`. Tests added with
+`Environment.add_test()` work with `is` but not yet in these filters.
+
 ### reverse
 
 Reverse an iterable or sequence.
@@ -366,7 +409,7 @@ Skip first N items.
 
 ### slice
 
-Slice into groups.
+Split into a number of contiguous groups, like Jinja. Earlier groups take the extra items, so `[1, 2, 3] | slice(2)` gives `[[1, 2], [3]]`. Pass `fill_with` to pad the groups that did not get an extra item.
 
 ```kida
 {% for column in items | slice(3) %}
@@ -612,7 +655,12 @@ Convert a value to a JSON string (marked safe so the autoescaper does not double
 | `indent` | `int \| None` | `None` | JSON indentation level |
 | `attr` | `bool` | `False` | HTML-entity-encode for safe use in double-quoted HTML attributes |
 
-**In `<script>` tags** (default — raw JSON; fine for trusted data and `<script type="application/json">`):
+The default output escapes `<`, `>`, `&` and `'` as `\u003c`, `\u003e`, `\u0026` and `\u0027`
+(the same escaping as Jinja's `htmlsafe_json_dumps`). JSON parsers decode them back, so the
+data is unchanged, and the text cannot close a script block, open an HTML comment, or end a
+single-quoted attribute.
+
+**In `<script>` tags** (default; safe against `</script>` and `<!--<script>` breakouts):
 
 ```kida
 <script type="application/json">{{ data | tojson }}</script>
@@ -620,7 +668,7 @@ Convert a value to a JSON string (marked safe so the autoescaper does not double
 {{ data | tojson(indent=2) }}
 ```
 
-Raw `tojson` output does not escape `</script>` or `<` inside the JSON text. If the serialized data is not trusted, avoid inlining it in an executable `<script>` block; use `type="application/json"` and parse in JS, or fetch JSON separately.
+The output is JSON, not JavaScript: inline it only where JSON is valid JavaScript (an assignment or argument), never inside a JavaScript string you build by hand.
 
 
 **In HTML attributes** (use `attr=true` so quotes do not break the attribute):
@@ -629,7 +677,7 @@ Raw `tojson` output does not escape `</script>` or `<` inside the JSON text. If 
 <div x-data="{{ config | tojson(attr=true) }}">
 ```
 
-You can also use a single-quoted attribute with the default filter: `x-data='{{ config | tojson }}'`.
+You can also use a single-quoted attribute with the default filter: `x-data='{{ config | tojson }}'`. The default output escapes `'`, so it cannot end the attribute.
 
 ### typeof
 

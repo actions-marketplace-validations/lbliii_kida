@@ -27,12 +27,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from kida._types import Token, TokenType
 from kida.nodes import Template, TemplateContext
 from kida.parser.blocks import BlockParsingMixin
 from kida.parser.expressions import ExpressionParsingMixin
 from kida.parser.statements import StatementParsingMixin
 from kida.parser.tokens import TokenNavigationMixin
+from kida.tokens import Token, TokenType
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -122,7 +122,8 @@ class Parser(
         self._tokens = tokens
         self._pos = 0
         self._name = name
-        self._filename = filename
+        # from_string() supplies only a name; errors should still name the template.
+        self._filename = filename or name
         self._source = source
         self._autoescape = autoescape
         self._block_stack: list[tuple[str, int, int]] = []  # (block_type, lineno, col)

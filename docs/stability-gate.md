@@ -32,6 +32,27 @@ all tracked Python under `src/kida/`, `tests/`, `examples/`, `benchmarks/`, and
 tool-managed directories remain intentionally excluded by Ruff's standard
 discovery rules.
 
+`make preflight` is the cheap local gate: Ruff lint, Ruff format, `ty`,
+`make check-runtime-imports`, `make check-internal-imports`, and
+`make check-template-privacy`. It does not run the full suite. The `preflight`
+CI job runs Ruff, format, and those three import checks, and the pytest jobs
+wait for it. `ty` stays in the `Type Check (ty)` job below, so a private
+import, a third-party import, or a new private `Template` attribute access
+fails without waiting for pytest.
+
+`make check-runtime-imports` scans `src/kida` for third-party imports.
+Optional framework imports stay inside functions under `src/kida/contrib`,
+and `wcwidth` stays inside an `ImportError` handler.
+`make check-internal-imports` compares cross-package private imports with
+`scripts/internal_import_baseline.json` and fails when a site is added or
+removed. `make check-template-privacy` does the same for private attribute
+reads and writes on `Template`, using
+`scripts/template_privacy_baseline.json`. Names only `Template` stores are
+flagged on any receiver. Names shared with other classes, such as `_source`
+and `_filename`, are flagged when the receiver looks like a template. The
+`kida.template` package is the owner and is not flagged. All three checks
+are part of `make verify-stability`.
+
 The `Type Check (ty)` job in `.github/workflows/tests.yml` is the authoritative
 CI type-check lane. It keeps raw `ty` failure output visible and adds the
 rendered JUnit report; no separate workflow runs the same check.

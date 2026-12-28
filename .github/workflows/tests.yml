@@ -22,6 +22,7 @@ jobs:
   # Fast check: unit tests for quick PR feedback
   test:
     name: Pytest + Coverage
+    needs: preflight
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -167,9 +168,9 @@ jobs:
           kida-command: uv run kida
         continue-on-error: true
 
-  # Linting
-  lint:
-    name: Lint (ruff)
+  # Cheap gate before pytest. Ty stays in the typecheck job (one authoritative lane).
+  preflight:
+    name: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -221,6 +222,40 @@ jobs:
         run: |
           uv run ruff format --check .
 
+      - name: Check runtime imports
+        run: |
+          uv run python scripts/check_runtime_imports.py
+
+      - name: Check internal imports
+        run: |
+          uv run python scripts/check_internal_imports.py
+
+      - name: Check Template privacy
+        run: |
+          uv run python scripts/check_template_privacy.py
+
+  frozen-bundle:
+    name: Frozen bundle (${{ matrix.os }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.14t"
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Build and run a PyInstaller app from a read-only bundle
+        run: uv run --with pyinstaller pytest tests/test_frozen_bundle.py tests/test_frozen_layout.py -q --tb=short
+
   release-collector:
     name: Release Collector Integration
     if: github.event_name == 'pull_request'
@@ -255,6 +290,7 @@ jobs:
   # Thread safety tests
   thread-safety:
     name: Thread Safety
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -308,6 +344,7 @@ jobs:
   # Async tests
   async-tests:
     name: Async Tests
+    needs: preflight
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -338,6 +375,7 @@ jobs:
   # Slow/comprehensive tests (weekly/manual only)
   slow-tests:
     name: Full Test Suite
+    needs: preflight
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -377,6 +415,43 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
         continue-on-error: true
+
+  # Seeded random fuzz: the Plume-style harnesses again with a fresh seed each run and a bounded budget.
+  # The seed is the run id, printed in the pytest header; replay with KIDA_FUZZ=random KIDA_FUZZ_SEED=<seed>.
+  # The deterministic corpus and the fixed-seed run in the main job are unchanged.
+  fuzz-random:
+    name: Fuzz (seeded random)
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.14t"
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('uv.lock') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+      - name: Run the Plume-style fuzzers with a random seed
+        env:
+          CI: true
+          PYTHON_GIL: "0"
+          KIDA_FUZZ: random
+          KIDA_FUZZ_EXAMPLES: "300"
+          KIDA_FUZZ_SEED: ${{ github.run_id }}
+        run: |
+          uv run pytest -n 0 -q --tb=short --timeout=900 tests/test_plume_style_fuzz.py tests/test_plume_limits_fuzz.py
 
   # Benchmark regression check (runs on PR and main; fails if >threshold slower than baseline)
   benchmark-regression:
